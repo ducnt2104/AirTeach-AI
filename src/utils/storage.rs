@@ -225,8 +225,8 @@ impl Default for AppConfig {
             layout_mode: BoardLayoutMode::SplitScreenAi,
             floating_glass_toolbar: true,
             live_subtitles_enabled: true,
-            one_euro_min_cutoff: 1.35,
-            one_euro_beta: 0.012,
+            one_euro_min_cutoff: 2.4,
+            one_euro_beta: 6.5,
             one_euro_d_cutoff: 1.0,
             rdp_epsilon: 1.8,
             auto_shape_snap: true,
@@ -801,8 +801,20 @@ impl LocalStorage {
                 })
         {
             if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&json_str) {
+                let mut changed = false;
                 if cfg.gemini_model.trim().is_empty() || cfg.gemini_model == "gemini-2.0-flash" {
                     cfg.gemini_model = "gemini-3.8-flash".to_string();
+                    changed = true;
+                }
+                if (cfg.one_euro_min_cutoff - 1.35).abs() < 1e-4
+                    && (cfg.one_euro_beta - 0.012).abs() < 1e-4
+                {
+                    cfg.one_euro_min_cutoff = 2.4;
+                    cfg.one_euro_beta = 6.5;
+                    cfg.one_euro_d_cutoff = 1.0;
+                    changed = true;
+                }
+                if changed {
                     self.save_config(&cfg);
                 }
                 return cfg;
@@ -1001,6 +1013,9 @@ mod tests {
         assert_eq!(cfg.theme_mode, ThemeMode::Dark);
         assert!(!cfg.tutorial_dismissed);
         assert!(!cfg.tutorial_deleted);
+        assert!((cfg.one_euro_min_cutoff - 2.4).abs() < 1e-5);
+        assert!((cfg.one_euro_beta - 6.5).abs() < 1e-5);
+        assert!((cfg.one_euro_d_cutoff - 1.0).abs() < 1e-5);
     }
 
     #[test]

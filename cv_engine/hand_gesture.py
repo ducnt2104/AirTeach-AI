@@ -35,7 +35,9 @@ import cv2
 import numpy as np
 
 from cv_engine.app_paths import get_app_logger
+from cv_engine.performance_pipeline import compute_cv_tracking_size
 from cv_engine.preprocessing import sharpen_and_contrast_roi
+from cv_engine.vision_config import load_vision_config
 from cv_engine.rust_bridge import (
     HAS_RUST_CORE,
     catmull_rom_spline_fast,
@@ -645,22 +647,26 @@ class OneEuroFilter1D:
         self.t_prev = None
 
     def filter(self, x: float, t_sec: float) -> float:
+        xf = float(x)
+        tf = float(t_sec)
         if self._rs is not None:
-            return float(self._rs.filter(float(x), float(t_sec)))
+            return float(self._rs.filter(xf, tf))
+        if not (math.isfinite(xf) and math.isfinite(tf)):
+            return self.x_prev if self.x_prev is not None else 0.0
         if self.x_prev is None or self.t_prev is None:
-            self.x_prev = float(x)
-            self.t_prev = float(t_sec)
+            self.x_prev = xf
+            self.t_prev = tf
             self.dx_prev = 0.0
-            return float(x)
+            return xf
 
-        t_e = max(1e-4, float(t_sec) - self.t_prev)
-        self.t_prev = float(t_sec)
+        t_e = max(1e-4, tf - self.t_prev)
+        self.t_prev = tf
         a_d = _smoothing_factor(t_e, self._d_cutoff)
-        dx = (float(x) - self.x_prev) / t_e
+        dx = (xf - self.x_prev) / t_e
         dx_hat = _exponential_smoothing(a_d, dx, self.dx_prev)
         cutoff = self._min_cutoff + self._beta * abs(dx_hat)
         a = _smoothing_factor(t_e, cutoff)
-        x_hat = _exponential_smoothing(a, float(x), self.x_prev)
+        x_hat = _exponential_smoothing(a, xf, self.x_prev)
         self.x_prev = x_hat
         self.dx_prev = dx_hat
         return x_hat
@@ -740,68 +746,78 @@ class HandTelemetryPacket:
 
 class Kinematic60HzExtrapolator:
     """
-    Decoupled 60Hz Kinematic Velocity Extrapolator + Adaptive One-Euro Filter.
+    Decoupled 60Hz Causal Zero-Overshoot Settle Extrapolator.
     Uses `airteach_core_rs.RustKinematic60HzExtrapolator` for sub-millisecond updates,
-    with seamless pure-Python fallback.
+    with identical pure-Python critically damped settle fallback (`k = 55.0 s^-1`).
     """
 
     def __init__(
         self,
-        min_cutoff: float = 0.8,
-        beta: float = 0.04,
+        min_cutoff: float = 8.0,
+        beta: float = 6.5,
         d_cutoff: float = 1.0,
         max_stale_sec: float = 0.16,
     ) -> None:
-        self.filter = OneEuroFilter2D(min_cutoff=min_cutoff, beta=beta, d_cutoff=d_cutoff)
+        eff_cutoff = max(8.0, float(min_cutoff))
+        self.filter = OneEuroFilter2D(min_cutoff=eff_cutoff, beta=beta, d_cutoff=d_cutoff)
         self.max_stale_sec = max(0.05, float(max_stale_sec))
         self._rs_extrap = make_kinematic_60hz_extrapolator(
-            min_cutoff=min_cutoff,
+            min_cutoff=eff_cutoff,
             beta=beta,
             d_cutoff=d_cutoff,
             max_stale_sec=self.max_stale_sec,
         )
         self.anchor_xy: Optional[Tuple[float, float]] = None
-        self.anchor_t: float = 0.0
+        self.anchor_t: Optional[float] = None
+        self._has_anchor: bool = False
         self.velocity: Tuple[float, float] = (0.0, 0.0)
         self.last_output: Optional[Tuple[float, float]] = None
+        self.settle_start: Optional[Tuple[float, float]] = None
 
     def reset(self) -> None:
         if self._rs_extrap is not None:
             self._rs_extrap.reset()
         self.filter.reset()
         self.anchor_xy = None
-        self.anchor_t = 0.0
+        self.anchor_t = None
+        self._has_anchor = False
         self.velocity = (0.0, 0.0)
         self.last_output = None
+        self.settle_start = None
 
     def ingest_vision(
         self,
         cursor_norm: Optional[Tuple[float, float]],
         t_sec: Optional[float] = None,
     ) -> Optional[Tuple[float, float]]:
-        now = time.perf_counter() if t_sec is None else float(t_sec)
-        if self._rs_extrap is not None:
-            pt = (float(cursor_norm[0]), float(cursor_norm[1])) if cursor_norm is not None else None
-            out = self._rs_extrap.ingest_vision(pt, now)
-            self.last_output = tuple(out) if out is not None else None
-            self.velocity = tuple(self._rs_extrap.velocity)
-            if cursor_norm is None:
-                self.anchor_xy = None
-                self.anchor_t = 0.0
-            else:
-                self.anchor_xy = (max(0.0, min(1.0, pt[0])), max(0.0, min(1.0, pt[1])))  # type: ignore[index]
-                self.anchor_t = now
-            return self.last_output
-
         if cursor_norm is None:
             self.reset()
             return None
 
-        cx = max(0.0, min(1.0, float(cursor_norm[0])))
-        cy = max(0.0, min(1.0, float(cursor_norm[1])))
-        if self.anchor_xy is not None and self.anchor_t > 0.0:
+        now = time.perf_counter() if t_sec is None else float(t_sec)
+        px_raw = float(cursor_norm[0])
+        py_raw = float(cursor_norm[1])
+        if not (math.isfinite(px_raw) and math.isfinite(py_raw) and math.isfinite(now)):
+            return self.last_output
+
+        cx = max(0.0, min(1.0, px_raw))
+        cy = max(0.0, min(1.0, py_raw))
+
+        if self._rs_extrap is not None:
+            out = self._rs_extrap.ingest_vision((cx, cy), now)
+            self.last_output = tuple(out) if out is not None else None
+            self.velocity = tuple(self._rs_extrap.velocity)
+            self.anchor_xy = (cx, cy)
+            self.anchor_t = now
+            self._has_anchor = True
+            self.settle_start = self.last_output
+            return self.last_output
+
+        stale_reset = True
+        if self._has_anchor and self.anchor_xy is not None and self.anchor_t is not None:
             dt = max(1e-3, now - self.anchor_t)
-            if dt <= 0.25:
+            if dt <= max(self.max_stale_sec, 0.25):
+                stale_reset = False
                 inst_vx = max(-3.5, min(3.5, (cx - self.anchor_xy[0]) / dt))
                 inst_vy = max(-3.5, min(3.5, (cy - self.anchor_xy[1]) / dt))
                 vx = 0.55 * self.velocity[0] + 0.45 * inst_vx
@@ -809,42 +825,57 @@ class Kinematic60HzExtrapolator:
                 self.velocity = (vx, vy)
             else:
                 self.velocity = (0.0, 0.0)
-                self.filter.reset()
         else:
             self.velocity = (0.0, 0.0)
 
+        if not stale_reset:
+            if self.anchor_xy is not None and self.anchor_t is not None and self.settle_start is not None:
+                dt_prev = max(0.0, now - self.anchor_t)
+                if dt_prev <= self.max_stale_sec:
+                    decay = math.exp(-55.0 * dt_prev)
+                    latched: Tuple[float, float] = (
+                        max(0.0, min(1.0, self.anchor_xy[0] + (self.settle_start[0] - self.anchor_xy[0]) * decay)),
+                        max(0.0, min(1.0, self.anchor_xy[1] + (self.settle_start[1] - self.anchor_xy[1]) * decay)),
+                    )
+                else:
+                    latched = self.last_output if self.last_output is not None else (cx, cy)
+            else:
+                latched = self.last_output if self.last_output is not None else (cx, cy)
+        else:
+            latched = (cx, cy)
+
+        self.settle_start = latched
         self.anchor_xy = (cx, cy)
         self.anchor_t = now
-        out = self.filter.filter((cx, cy), now)
-        clamped = (max(0.0, min(1.0, out[0])), max(0.0, min(1.0, out[1])))
-        self.last_output = clamped
-        return clamped
+        self._has_anchor = True
+        self.last_output = latched
+        return self.last_output
 
     def sample_60hz(
         self,
         t_sec: Optional[float] = None,
     ) -> Tuple[Optional[Tuple[float, float]], bool]:
         now = time.perf_counter() if t_sec is None else float(t_sec)
+        if not math.isfinite(now):
+            return None, False
         if self._rs_extrap is not None:
             pt, is_ext = self._rs_extrap.sample_60hz(now)
             out = tuple(pt) if pt is not None else None
             self.last_output = out
             return out, bool(is_ext)
 
-        if self.anchor_xy is None:
+        if not self._has_anchor or self.anchor_xy is None or self.anchor_t is None:
             return None, False
-        elapsed = now - self.anchor_t
+        elapsed = max(0.0, now - self.anchor_t)
         if elapsed > self.max_stale_sec:
             return None, False
 
-        dt = max(0.0, min(0.045, elapsed))
-        decay = math.exp(-10.0 * dt)
-        px = max(0.0, min(1.0, self.anchor_xy[0] + self.velocity[0] * dt * decay))
-        py = max(0.0, min(1.0, self.anchor_xy[1] + self.velocity[1] * dt * decay))
-        out = self.filter.filter((px, py), now)
-        clamped = (max(0.0, min(1.0, out[0])), max(0.0, min(1.0, out[1])))
-        self.last_output = clamped
-        return clamped, (dt > 0.004)
+        start = self.settle_start if self.settle_start is not None else self.anchor_xy
+        decay = math.exp(-55.0 * elapsed)
+        px = max(0.0, min(1.0, self.anchor_xy[0] + (start[0] - self.anchor_xy[0]) * decay))
+        py = max(0.0, min(1.0, self.anchor_xy[1] + (start[1] - self.anchor_xy[1]) * decay))
+        self.last_output = (px, py)
+        return self.last_output, True
 
 
 class KalmanVelocityPredictor2D:
@@ -879,17 +910,20 @@ class KalmanVelocityPredictor2D:
         self._last_meas = None
 
     def update(self, meas_x: float, meas_y: float, t_sec: float) -> Tuple[float, float]:
+        mx = float(meas_x)
+        my = float(meas_y)
+        t_val = float(t_sec)
+        if not (math.isfinite(mx) and math.isfinite(my) and math.isfinite(t_val)):
+            return (self.x, self.y) if self.initialized else (0.5, 0.5)
         if self._rs is not None:
-            ox, oy = self._rs.update(float(meas_x), float(meas_y), float(t_sec))
+            ox, oy = self._rs.update(mx, my, t_val)
             self.initialized = bool(self._rs.initialized)
             self.x = float(self._rs.x)
             self.y = float(self._rs.y)
             self.vx = float(self._rs.vx)
             self.vy = float(self._rs.vy)
-            self.last_t = float(t_sec)
+            self.last_t = t_val
             return (float(ox), float(oy))
-        mx = float(meas_x)
-        my = float(meas_y)
         if not self.initialized or self.last_t is None:
             self.initialized = True
             self.x = mx
@@ -898,12 +932,12 @@ class KalmanVelocityPredictor2D:
             self.vy = 0.0
             self.p_pos = 0.02
             self.p_vel = 0.1
-            self.last_t = float(t_sec)
+            self.last_t = t_val
             self._last_meas = (mx, my)
             return (mx, my)
 
-        dt = max(1e-3, min(0.25, float(t_sec) - self.last_t))
-        self.last_t = float(t_sec)
+        dt = max(1e-3, min(0.25, t_val - self.last_t))
+        self.last_t = t_val
         prev_mx, prev_my = self._last_meas if self._last_meas is not None else (self.x, self.y)
         self._last_meas = (mx, my)
 
@@ -913,8 +947,13 @@ class KalmanVelocityPredictor2D:
         self.p_pos = self.p_pos + self.p_vel * (dt * dt) + self.q * dt
         self.p_vel = self.p_vel + self.q
 
-        # Innovation & Kalman gain
-        k_pos = self.p_pos / max(1e-6, self.p_pos + self.r)
+        # High active measurement trust (pos_gain >= 0.96) + zero forward overshoot on deceleration/corners.
+        prev_vx = self.vx
+        prev_vy = self.vy
+        raw_k = self.p_pos / max(1e-9, self.p_pos + self.r * 0.02)
+        k_pos = max(0.96, min(1.0, raw_k))
+        if (px - mx) * prev_vx + (py - my) * prev_vy > 0.0:
+            k_pos = 1.0
         inn_x = mx - px
         inn_y = my - py
 
@@ -924,27 +963,31 @@ class KalmanVelocityPredictor2D:
         raw_vy = (my - prev_my) / dt
         self.vx = max(-2.5, min(2.5, 0.35 * self.vx + 0.65 * raw_vx))
         self.vy = max(-2.5, min(2.5, 0.35 * self.vy + 0.65 * raw_vy))
-        self.p_pos = (1.0 - k_pos) * self.p_pos
+        self.p_pos = max(1e-4, (1.0 - k_pos) * self.p_pos)
 
         return (max(0.0, min(1.0, self.x)), max(0.0, min(1.0, self.y)))
 
     def predict_dropout(self, t_sec: float, damping: float = 0.86) -> Optional[Tuple[float, float]]:
+        t_val = float(t_sec)
+        damp = float(damping)
+        if not (math.isfinite(t_val) and math.isfinite(damp)):
+            return (self.x, self.y) if self.initialized else None
         if self._rs is not None:
-            res = self._rs.predict_dropout(float(t_sec), float(damping))
+            res = self._rs.predict_dropout(t_val, damp)
             self.x = float(self._rs.x)
             self.y = float(self._rs.y)
             self.vx = float(self._rs.vx)
             self.vy = float(self._rs.vy)
-            self.last_t = float(t_sec)
+            self.last_t = t_val
             return (float(res[0]), float(res[1])) if res is not None else None
         if not self.initialized or self.last_t is None:
             return None
-        dt = max(0.0, min(0.12, float(t_sec) - self.last_t))
-        self.last_t = float(t_sec)
+        dt = max(0.0, min(0.12, t_val - self.last_t))
+        self.last_t = t_val
         self.x = max(0.0, min(1.0, self.x + self.vx * dt))
         self.y = max(0.0, min(1.0, self.y + self.vy * dt))
-        self.vx *= damping
-        self.vy *= damping
+        self.vx *= damp
+        self.vy *= damp
         return (self.x, self.y)
 
 
@@ -980,9 +1023,9 @@ class GestureFsmEngine:
         self,
         min_hold_frames: int = 3,
         min_hold_sec: float = 0.080,
-        grace_period_sec: float = 0.160,
-        min_cutoff: float = 1.45,
-        beta: float = 0.020,
+        grace_period_sec: float = 0.180,
+        min_cutoff: float = 2.4,
+        beta: float = 6.5,
         d_cutoff: float = 1.0,
         frame_size: Tuple[int, int] = (640, 480),
         deadzone_px: float = 2.0,
@@ -1037,7 +1080,34 @@ class GestureFsmEngine:
         self.last_classify_meta: Dict[str, object] = {}
         self.prev_fingers: List[bool] = [False] * 5
         self.vote_window: Deque[str] = deque(maxlen=self.voting_window_size)
+        self.pose_vote_window: Deque[str] = deque(maxlen=self.voting_window_size)
+        self.stabilized_pose_tag: Optional[str] = None
         self._raw_first_seen: Dict[str, float] = {}
+
+    def set_one_euro_min_cutoff(self, min_cutoff: float) -> None:
+        val = float(min_cutoff)
+        if not math.isfinite(val) or val <= 0.0:
+            return
+        self.cursor_filter.fx.min_cutoff = val
+        self.cursor_filter.fy.min_cutoff = val
+        if self._rs_fsm is not None and hasattr(self._rs_fsm, "set_one_euro_min_cutoff"):
+            self._rs_fsm.set_one_euro_min_cutoff(val)
+
+    def _update_stabilized_pose(self, raw_pose_tag: str) -> str:
+        tag = str(raw_pose_tag or "HOVER")
+        self.pose_vote_window.append(tag)
+        if self.stabilized_pose_tag is None:
+            self.stabilized_pose_tag = tag
+            return tag
+        counts = Counter(self.pose_vote_window)
+        top_pose, top_count = counts.most_common(1)[0]
+        if top_pose != self.stabilized_pose_tag:
+            cur_count = counts.get(self.stabilized_pose_tag, 0)
+            if top_count >= self.voting_min_votes and (
+                top_count > cur_count or (top_count == cur_count and tag == top_pose)
+            ):
+                self.stabilized_pose_tag = top_pose
+        return self.stabilized_pose_tag
 
     def _apply_deadzone(
         self,
@@ -1086,9 +1156,16 @@ class GestureFsmEngine:
             cls_meta = r.get("classify_meta")
             if isinstance(cls_meta, dict):
                 self.last_classify_meta = dict(cls_meta)
+                raw_ptag = str(self.last_classify_meta.get("pose_tag", "HOVER"))
+                voted_ptag = self._update_stabilized_pose(raw_ptag)
+                self.last_classify_meta["raw_pose_tag"] = raw_ptag
+                self.last_classify_meta["pose_tag"] = voted_ptag
                 fgs = cls_meta.get("fingers")
                 if isinstance(fgs, list) and len(fgs) == 5:
                     self.prev_fingers = [bool(x) for x in fgs]
+            elif st_val == "IDLE" and lm_in is None:
+                self.pose_vote_window.clear()
+                self.stabilized_pose_tag = None
             return GestureFsmSnapshot(
                 fsm_state=self.fsm_state,
                 active_gesture=self.active_gesture,
@@ -1128,6 +1205,10 @@ class GestureFsmEngine:
                 info["gesture"] = "CLICK"
                 info["pose_tag"] = "PINCH"
             info["pinch_ratio"] = round(smoothed_pinch_ratio, 4)
+            raw_ptag = str(info.get("pose_tag", "HOVER"))
+            voted_ptag = self._update_stabilized_pose(raw_ptag)
+            info["raw_pose_tag"] = raw_ptag
+            info["pose_tag"] = voted_ptag
             self.last_classify_meta = info
             self.prev_fingers = list(info["fingers"])  # type: ignore[arg-type]
             self.last_smoothed_pinch_ratio = float(smoothed_pinch_ratio)
@@ -1220,6 +1301,8 @@ class GestureFsmEngine:
         self.candidate_since_sec = None
         self.prev_fingers = [False] * 5
         self.vote_window.clear()
+        self.pose_vote_window.clear()
+        self.stabilized_pose_tag = None
         self._raw_first_seen.clear()
         self.last_cursor = None
         self.deadzone_cursor = None
@@ -1289,17 +1372,37 @@ class HandGestureEngine:
         pinch_enter_ratio: float = 0.28,
         pinch_exit_ratio: float = 0.42,
         palm_facing_min_z: float = 0.20,
-        grace_period_sec: float = 0.160,
+        grace_period_sec: Optional[float] = None,
         voting_window_size: int = 7,
         voting_min_votes: int = 3,
-        one_euro_min_cutoff: float = 0.8,
-        one_euro_beta: float = 0.04,
-        one_euro_d_cutoff: float = 1.0,
+        one_euro_min_cutoff: Optional[float] = None,
+        one_euro_beta: Optional[float] = None,
+        one_euro_d_cutoff: Optional[float] = None,
         roi_unsharp_strength: float = 0.65,
         min_hold_frames: int = 3,
         min_hold_sec: float = 0.080,
         model_complexity: int = 1,
     ) -> None:
+        if (
+            grace_period_sec is None
+            or one_euro_min_cutoff is None
+            or one_euro_beta is None
+            or one_euro_d_cutoff is None
+        ):
+            vcfg = load_vision_config()
+            if grace_period_sec is None:
+                grace_period_sec = vcfg.gesture_3d.grace_period_ms / 1000.0
+            if one_euro_min_cutoff is None:
+                one_euro_min_cutoff = vcfg.gesture_3d.one_euro_min_cutoff
+            if one_euro_beta is None:
+                one_euro_beta = vcfg.gesture_3d.one_euro_beta
+            if one_euro_d_cutoff is None:
+                one_euro_d_cutoff = vcfg.gesture_3d.one_euro_d_cutoff
+        eff_grace = float(grace_period_sec)
+        eff_min_cutoff = float(one_euro_min_cutoff)
+        eff_beta = float(one_euro_beta)
+        eff_d_cutoff = float(one_euro_d_cutoff)
+
         self.num_hands = max(1, min(2, int(num_hands)))
         self.min_detection_confidence = float(min_detection_confidence)
         self.min_presence_confidence = float(min_presence_confidence)
@@ -1321,10 +1424,10 @@ class HandGestureEngine:
         self.left_fsm = GestureFsmEngine(
             min_hold_frames=min_hold_frames,
             min_hold_sec=min_hold_sec,
-            grace_period_sec=grace_period_sec,
-            min_cutoff=one_euro_min_cutoff,
-            beta=one_euro_beta,
-            d_cutoff=one_euro_d_cutoff,
+            grace_period_sec=eff_grace,
+            min_cutoff=eff_min_cutoff,
+            beta=eff_beta,
+            d_cutoff=eff_d_cutoff,
             voting_window_size=voting_window_size,
             voting_min_votes=voting_min_votes,
             pinch_enter_ratio=pinch_enter_ratio,
@@ -1334,10 +1437,10 @@ class HandGestureEngine:
         self.right_fsm = GestureFsmEngine(
             min_hold_frames=min_hold_frames,
             min_hold_sec=min_hold_sec,
-            grace_period_sec=grace_period_sec,
-            min_cutoff=one_euro_min_cutoff,
-            beta=one_euro_beta,
-            d_cutoff=one_euro_d_cutoff,
+            grace_period_sec=eff_grace,
+            min_cutoff=eff_min_cutoff,
+            beta=eff_beta,
+            d_cutoff=eff_d_cutoff,
             voting_window_size=voting_window_size,
             voting_min_votes=voting_min_votes,
             pinch_enter_ratio=pinch_enter_ratio,
@@ -1347,6 +1450,8 @@ class HandGestureEngine:
         self.frame_skip_lock = FrameSkipLock()
         self._last_hand_roi_boxes: List[List[float]] = []
         self._last_hand_seen_ts: float = 0.0
+        self._consecutive_roi_misses: int = 0
+        self._roi_miss_since_ts: float = 0.0
         self._last_valid_left: Optional[Dict[str, object]] = None
         self._last_valid_right: Optional[Dict[str, object]] = None
         self._prev_hand_centers: Dict[str, Tuple[float, float, float]] = {}
@@ -1660,7 +1765,12 @@ class HandGestureEngine:
         enable_roi_sharpen: bool,
     ) -> List[Tuple[List[List[float]], float, str, bool]]:
         fh, fw = rgb_frame.shape[:2]
-        sw, sh = max(160, int(target_wh[0])), max(120, int(target_wh[1]))
+        sw, sh = compute_cv_tracking_size(
+            fw,
+            fh,
+            max_w=max(160, int(target_wh[0])),
+            max_h=max(120, int(target_wh[1])),
+        )
         if fw > sw or fh > sh:
             scan_rgb = np.ascontiguousarray(cv2.resize(rgb_frame, (sw, sh), interpolation=cv2.INTER_AREA), dtype=np.uint8)
         else:
@@ -1761,9 +1871,11 @@ class HandGestureEngine:
             )
             if need_full_scan:
                 self.last_tracking_mode = "FALLBACK_FULL" if roi_missed else "FULL_SCAN"
-                wide_wh = (
-                    min(fw, max(320, int(search_size[0]))),
-                    min(fh, max(180, int(search_size[1]))),
+                wide_wh = compute_cv_tracking_size(
+                    fw,
+                    fh,
+                    max_w=max(320, int(search_size[0])),
+                    max_h=max(180, int(search_size[1])),
                 )
                 scan_hits = self._run_frame_scan(
                     rgb_contig,
@@ -1774,12 +1886,30 @@ class HandGestureEngine:
                 )
                 self._merge_unique_hand_candidates(unfiltered_candidates, scan_hits)
 
-                # Periodic 800x600 HD fallback on 720p+ sensors for distant hands without doubling every frame
-                if not unfiltered_candidates and (fw >= 800 or fh >= 600) and (self._detect_tick % 6 == 0):
+                if not unfiltered_candidates:
+                    self._consecutive_roi_misses += 1
+                    if self._roi_miss_since_ts <= 0.0:
+                        self._roi_miss_since_ts = now_mono
+
+                # Immediate full-frame recovery after >= 2 missed frames (or >= 50ms) across >= 320px wide frames
+                hd_wh = compute_cv_tracking_size(
+                    fw,
+                    fh,
+                    max_w=min(fw, 800),
+                    max_h=min(fh, 600),
+                )
+                miss_elapsed = (now_mono - self._roi_miss_since_ts) if self._roi_miss_since_ts > 0.0 else 0.0
+                seen_elapsed = (now_mono - self._last_hand_seen_ts) if self._last_hand_seen_ts > 0.0 else 0.0
+                if (
+                    not unfiltered_candidates
+                    and fw >= 320
+                    and hd_wh != wide_wh
+                    and (self._consecutive_roi_misses >= 2 or miss_elapsed >= 0.050 or seen_elapsed >= 0.050)
+                ):
                     self.last_tracking_mode = "FULL_FRAME_HD"
                     hd_hits = self._run_frame_scan(
                         rgb_contig,
-                        (min(fw, 800), min(fh, 600)),
+                        hd_wh,
                         face_boxes,
                         roi_target_size=roi_target_size,
                         enable_roi_sharpen=enable_roi_sharpen,
@@ -1809,6 +1939,10 @@ class HandGestureEngine:
                         )
                     ]
                     self._merge_unique_hand_candidates(unfiltered_candidates, hint_hits)
+
+            if unfiltered_candidates:
+                self._consecutive_roi_misses = 0
+                self._roi_miss_since_ts = 0.0
 
             # Apply Teacher Lock (Fail-Open) while preserving raw_hands for visual verification
             raw_candidates: List[Tuple[List[List[float]], float, str, bool]] = []
@@ -1840,12 +1974,16 @@ class HandGestureEngine:
                 cy = 0.5 * (min(ys) + max(ys))
                 side_key = (cat_name or "right").lower()
                 pred_dx, pred_dy = 0.0, 0.0
+                speed_norm_s = 0.0
                 prev_info = self._prev_hand_centers.get(side_key)
                 if prev_info is not None:
                     dt_c = now_mono - prev_info[2]
                     if 0.005 <= dt_c <= 0.14:
-                        pred_dx = max(-0.08, min(0.08, (cx - prev_info[0])))
-                        pred_dy = max(-0.08, min(0.08, (cy - prev_info[1])))
+                        raw_dx = cx - prev_info[0]
+                        raw_dy = cy - prev_info[1]
+                        pred_dx = max(-0.14, min(0.14, raw_dx))
+                        pred_dy = max(-0.14, min(0.14, raw_dy))
+                        speed_norm_s = math.hypot(raw_dx, raw_dy) / dt_c
                 self._prev_hand_centers[side_key] = (cx, cy, now_mono)
 
                 # Generous >= 45% padded velocity-predicted square ROI around detected hand (Rust fast math)
@@ -1859,6 +1997,7 @@ class HandGestureEngine:
                         pred_dy=pred_dy,
                         expand_factor=self.roi_expand_factor,
                         padding_ratio=self.ROI_PADDING_RATIO,
+                        speed_norm_s=speed_norm_s,
                     )
                 )
 
@@ -1986,6 +2125,9 @@ class HandGestureEngine:
                         round(snap.cursor_norm[1], 4),
                     ]
                 if fsm.last_classify_meta:
+                    hand_obj["raw_pose_tag"] = fsm.last_classify_meta.get(
+                        "raw_pose_tag", hand_obj.get("pose_tag", "HOVER")
+                    )
                     hand_obj["pose_tag"] = fsm.last_classify_meta.get(
                         "pose_tag", hand_obj.get("pose_tag", "HOVER")
                     )
@@ -2325,12 +2467,15 @@ def catmull_rom_spline(
     n = len(pts)
     if n <= 2 or samples_per_segment <= 1:
         return pts
-    fast = catmull_rom_spline_fast(pts, max(2, int(samples_per_segment)), float(alpha))
+    alpha_c = max(0.0, min(1.0, float(alpha))) if math.isfinite(float(alpha)) else 0.5
+    fast = catmull_rom_spline_fast(pts, max(2, int(samples_per_segment)), alpha_c)
     if fast is not None:
         return fast
 
     out: List[Tuple[float, float]] = [pts[0]]
-    ext = [pts[0]] + pts + [pts[-1]]
+    p_start = (2.0 * pts[0][0] - pts[1][0], 2.0 * pts[0][1] - pts[1][1])
+    p_end = (2.0 * pts[-1][0] - pts[-2][0], 2.0 * pts[-1][1] - pts[-2][1])
+    ext = [p_start] + pts + [p_end]
     steps = max(2, int(samples_per_segment))
 
     for i in range(1, len(ext) - 2):
@@ -2338,7 +2483,7 @@ def catmull_rom_spline(
 
         def _tj(ti: float, pa: Tuple[float, float], pb: Tuple[float, float]) -> float:
             d = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
-            return ti + max(1e-4, d ** alpha)
+            return ti + max(1e-4, d) ** alpha_c
 
         t0 = 0.0
         t1 = _tj(t0, p0, p1)
@@ -2554,7 +2699,8 @@ class SlideNavigationGestureDetector:
             self._question_fired = False
 
         # 3. Horizontal Air-Swipe (Next/Prev) + Vertical Air-Swipe (Scroll Up/Down) — Rust accelerated
-        if pose_tag in ("OPEN_PALM", "HOVER", "TWO_FINGERS", "INDEX"):
+        # Exclude active drawing / action poses (`INDEX`, `PINCH`, `FIST`, `THREE_FINGERS`, `QUESTION_HOLD`)
+        if pose_tag in ("OPEN_PALM", "HOVER", "TWO_FINGERS"):
             if self._rs_swipe is not None:
                 ev, sdir, sdelta = self._rs_swipe.push_and_check(float(xy[0]), float(xy[1]), now, pose_tag)
                 if ev is not None:

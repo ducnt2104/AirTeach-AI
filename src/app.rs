@@ -18,7 +18,7 @@ use crate::ai::face_auth::{
 use crate::ai::gemini_chat::{
     mask_api_key, ApiConnectionStatus, ChatMessage, ChatStreamEvent, GeminiChatClient,
     GeminiHealthCheckResult, PedagogicalAnalysisMode, SubjectAssistantMode,
-    PEDAGOGICAL_INSPECTOR_SYSTEM_PROMPT,
+    LATEX_OCR_SYSTEM_PROMPT, PEDAGOGICAL_INSPECTOR_SYSTEM_PROMPT,
 };
 use crate::ai::lasso_ai_service::{
     extract_clean_beautified_formula, LassoQuickAction, LassoSelectionRegion,
@@ -72,6 +72,8 @@ use image::{ColorType, ImageBuffer, ImageEncoder, Rgba};
 use std::path::PathBuf;
 use std::thread;
 use std::time::Instant;
+
+const ISOLATED_OCR_MESSAGE_INDEX: usize = usize::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppScreen {
@@ -233,6 +235,7 @@ pub struct AirTeachApp {
     pub lasso_points: Vec<Point2D>,
     pub active_lasso_region: Option<LassoSelectionRegion>,
     pub pending_lasso_action: Option<LassoQuickAction>,
+    pub pending_ocr_reply: String,
     pub pending_low_confidence_confirmation: Option<BoardTextAnnotation>,
     pub ai_action_undo_stack: Vec<(Vec<PersistedStroke>, Vec<BoardTextAnnotation>)>,
     pub pending_ai_strokes: Vec<(usize, Vec<Point2D>)>,
@@ -547,6 +550,7 @@ impl AirTeachApp {
             lasso_points: Vec::with_capacity(128),
             active_lasso_region: None,
             pending_lasso_action: None,
+            pending_ocr_reply: String::new(),
             pending_low_confidence_confirmation: None,
             ai_action_undo_stack: Vec::with_capacity(16),
             pending_ai_strokes: Vec::new(),
@@ -1155,13 +1159,26 @@ impl AirTeachApp {
             }
         }
 
-        // Compute raw Right-hand landmarks, 3D pose, pinch_ratio, and One-Euro filtered board coordinates
+        // Compute raw Right-hand landmarks, stabilized pose (from 7/3 PoseMajorityVoter), pinch_ratio,
+        // ROI/grace continuity, and One-Euro filtered board coordinates
         let right_hand_opt = self.last_two_hand_frame.right_hand.as_ref();
+        let frame_in_grace = self.last_two_hand_frame.in_grace_period;
+        let _has_active_roi = self.last_two_hand_frame.active_roi_box.is_some();
         let hand_present = !state.no_hand_idle && right_hand_opt.is_some();
         let pinch_ratio = right_hand_opt.map(|rh| compute_pinch_ratio(&rh.landmarks));
-        let raw_pose = right_hand_opt
-            .map(|rh| classify_right_hand_raw(rh).0)
-            .unwrap_or(RightGesture::Idle);
+        let raw_pose = match self.last_two_hand_frame.stabilized_pose.as_deref() {
+            Some("INDEX") => RightGesture::DrawStroke,
+            Some("PINCH") => RightGesture::PinchToolSelect,
+            Some("FIST") => RightGesture::FistClench,
+            Some("THREE_FINGERS") => RightGesture::ThreeFingerUndo,
+            Some("OPEN_PALM") => RightGesture::PalmEraser,
+            Some("TWO_FINGERS") => RightGesture::HoverTwoFingers,
+            Some("QUESTION_HOLD") => RightGesture::SelectBoxVShape,
+            Some("HOVER") => RightGesture::Hover,
+            _ => right_hand_opt
+                .map(|rh| classify_right_hand_raw(rh).0)
+                .unwrap_or(RightGesture::Idle),
+        };
 
         let raw_board_pt_opt = state.right_cursor_norm.map(|r_norm| {
             let margin = 0.12_f32;
@@ -1181,7 +1198,7 @@ impl AirTeachApp {
             {
                 self.stroke_engine.reset_filter();
             }
-            let smoothed = self.stroke_engine.filter_point(raw_bp, t_sec);
+            let smoothed = self.stroke_engine.filter_pre_smoothed_point(raw_bp, t_sec);
             self.laser_pointer_board = Some(smoothed);
             self.prev_board_hand_present = hand_present;
             Some(smoothed)
@@ -1216,8 +1233,11 @@ impl AirTeachApp {
             }
             DrawingFsmAction::HoldGrace => {
                 self.active_stroke_raw = self.drawing_fsm.active_points();
-                self.last_snapped_shape_banner =
-                    "Đang giữ trạng thái vẽ (Chờ nhận lại tay <150ms)...".to_string();
+                self.last_snapped_shape_banner = if frame_in_grace {
+                    "Đang giữ trạng thái vẽ (Grace Period <180ms)...".to_string()
+                } else {
+                    "Đang giữ trạng thái vẽ (Chờ nhận lại tay <180ms)...".to_string()
+                };
             }
             DrawingFsmAction::CommitStrokeTrimmed(trimmed_pts) => {
                 self.active_stroke_raw = trimmed_pts;
@@ -1798,13 +1818,27 @@ impl AirTeachApp {
     }
 
     /// Crop the exact pixel bounding box of the teacher's selected area on canvas
-    /// (compositing slide pixels + handwritten vector ink strokes) and encode to PNG
-    /// using `image::codecs::png::PngEncoder`.
+    /// (compositing slide pixels when present + handwritten vector ink strokes) and encode to PNG.
+    /// For `BeautifyLatex` or stroke-only regions without underlying slide content, renders clean
+    /// dark-ink-on-white paper (`#000000` on `#FFFFFF`, no grid lines, `>= 24 px` quiet border).
     pub fn crop_selection_to_base64_png(&self) -> Option<(String, u32, u32)> {
+        let force_light_ocr = self.pending_lasso_action == Some(LassoQuickAction::BeautifyLatex);
+        self.crop_selection_to_base64_png_with_mode(force_light_ocr)
+    }
+
+    pub fn crop_selection_to_base64_png_with_mode(
+        &self,
+        force_light_ocr: bool,
+    ) -> Option<(String, u32, u32)> {
         let (min_pt, max_pt) = match self.selection_rect_board {
-            Some((a, b)) if (b.x - a.x).abs() > 12.0 && (b.y - a.y).abs() > 12.0 => (a, b),
+            Some((a, b)) if (b.x - a.x).abs() > 12.0 && (b.y - a.y).abs() > 12.0 => (
+                Point2D::new(a.x.min(b.x), a.y.min(b.y)),
+                Point2D::new(a.x.max(b.x), a.y.max(b.y)),
+            ),
             _ => {
-                if !self.strokes.is_empty() {
+                if let Some(ref region) = self.active_lasso_region {
+                    (region.min_pt, region.max_pt)
+                } else if !self.strokes.is_empty() {
                     let mut min_x = f32::MAX;
                     let mut min_y = f32::MAX;
                     let mut max_x = f32::MIN;
@@ -1827,42 +1861,71 @@ impl AirTeachApp {
             }
         };
 
-        let w = ((max_pt.x - min_pt.x).abs() as u32).clamp(180, 1280);
-        let h = ((max_pt.y - min_pt.y).abs() as u32).clamp(120, 720);
-        let bg_rgb = self.config.contrast_mode.canvas_bg_rgb();
-        let mut img: ImageBuffer<Rgba<u8>, Vec<u8>> =
-            ImageBuffer::from_pixel(w, h, Rgba([bg_rgb[0], bg_rgb[1], bg_rgb[2], 255]));
+        let slide_origin_x = 60.0_f32;
+        let slide_origin_y = 30.0_f32;
+        let slide_disp_w = 920.0_f32;
+        let slide_disp_h = 518.0_f32;
+        let active_slide = if self.slide_card_visible {
+            self.slides.get(self.current_slide_idx).filter(|s| {
+                !s.rgba_bytes.is_empty()
+                    && !s.title.contains("Bảng trắng Trống")
+                    && max_pt.x > slide_origin_x
+                    && min_pt.x < slide_origin_x + slide_disp_w
+                    && max_pt.y > slide_origin_y
+                    && min_pt.y < slide_origin_y + slide_disp_h
+            })
+        } else {
+            None
+        };
 
-        if let Some(slide) = self.slides.get(self.current_slide_idx) {
-            let slide_origin_x = 60.0_f32;
-            let slide_origin_y = 30.0_f32;
-            let slide_disp_w = 920.0_f32;
-            let slide_disp_h = 518.0_f32;
+        let light_ocr_mode = force_light_ocr || active_slide.is_none();
+        let quiet_pad = if light_ocr_mode { 28_u32 } else { 0_u32 };
+        let raw_w = ((max_pt.x - min_pt.x).abs().ceil() as u32).clamp(1, 1280);
+        let raw_h = ((max_pt.y - min_pt.y).abs().ceil() as u32).clamp(1, 720);
+        let content_w = raw_w.clamp(120, 1280);
+        let content_h = raw_h.clamp(80, 720);
+        let offset_x = (content_w - raw_w) / 2;
+        let offset_y = (content_h - raw_h) / 2;
+        let w = content_w + quiet_pad * 2;
+        let h = content_h + quiet_pad * 2;
 
-            for py in 0..h {
-                let board_y = min_pt.y + py as f32;
-                let rel_y = (board_y - slide_origin_y) / slide_disp_h;
-                if (0.0..=1.0).contains(&rel_y) {
-                    let sy =
-                        ((rel_y * slide.height as f32) as u32).min(slide.height.saturating_sub(1));
-                    for px in 0..w {
-                        let board_x = min_pt.x + px as f32;
-                        let rel_x = (board_x - slide_origin_x) / slide_disp_w;
-                        if (0.0..=1.0).contains(&rel_x) {
-                            let sx = ((rel_x * slide.width as f32) as u32)
-                                .min(slide.width.saturating_sub(1));
-                            let idx = ((sy * slide.width + sx) * 4) as usize;
-                            if idx + 3 < slide.rgba_bytes.len() {
-                                img.put_pixel(
-                                    px,
-                                    py,
-                                    Rgba([
-                                        slide.rgba_bytes[idx],
-                                        slide.rgba_bytes[idx + 1],
-                                        slide.rgba_bytes[idx + 2],
-                                        255,
-                                    ]),
-                                );
+        let bg_px = if light_ocr_mode {
+            Rgba([255, 255, 255, 255])
+        } else {
+            let bg_rgb = self.config.contrast_mode.canvas_bg_rgb();
+            Rgba([bg_rgb[0], bg_rgb[1], bg_rgb[2], 255])
+        };
+        let mut img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_pixel(w, h, bg_px);
+        let mut inner: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(raw_w, raw_h, bg_px);
+
+        if !light_ocr_mode {
+            if let Some(slide) = active_slide {
+                for py in 0..raw_h {
+                    let board_y = min_pt.y + py as f32;
+                    let rel_y = (board_y - slide_origin_y) / slide_disp_h;
+                    if (0.0..=1.0).contains(&rel_y) {
+                        let sy = ((rel_y * slide.height as f32) as u32)
+                            .min(slide.height.saturating_sub(1));
+                        for px in 0..raw_w {
+                            let board_x = min_pt.x + px as f32;
+                            let rel_x = (board_x - slide_origin_x) / slide_disp_w;
+                            if (0.0..=1.0).contains(&rel_x) {
+                                let sx = ((rel_x * slide.width as f32) as u32)
+                                    .min(slide.width.saturating_sub(1));
+                                let idx = ((sy * slide.width + sx) * 4) as usize;
+                                if idx + 3 < slide.rgba_bytes.len() {
+                                    inner.put_pixel(
+                                        px,
+                                        py,
+                                        Rgba([
+                                            slide.rgba_bytes[idx],
+                                            slide.rgba_bytes[idx + 1],
+                                            slide.rgba_bytes[idx + 2],
+                                            255,
+                                        ]),
+                                    );
+                                }
                             }
                         }
                     }
@@ -1870,36 +1933,88 @@ impl AirTeachApp {
             }
         }
 
-        // MODULE 4.2: High-Contrast Ink Extraction for Gemini AI Vision
-        // Render strokes at 1.5x thickness with full contrast (no Caro grid clutter)
+        // High-Contrast Ink Extraction for AI Vision (grid lines intentionally excluded)
+        // Render strictly inside `inner` (`raw_w x raw_h`) and filter by `active_lasso_region`
+        // so unselected strokes NEVER bleed into the 120x80 padding or the 28 px quiet white border.
         for stroke in &self.strokes {
-            let col = Rgba([
-                stroke.color_rgba[0],
-                stroke.color_rgba[1],
-                stroke.color_rgba[2],
-                255,
-            ]);
+            if let Some(ref region) = self.active_lasso_region {
+                if !region.contains_stroke(&stroke.display_points) {
+                    continue;
+                }
+            }
+            let col = if light_ocr_mode {
+                Rgba([0, 0, 0, 255])
+            } else {
+                Rgba([
+                    stroke.color_rgba[0],
+                    stroke.color_rgba[1],
+                    stroke.color_rgba[2],
+                    255,
+                ])
+            };
             let boosted_half_thick = ((stroke.thickness * 1.5) * 0.5).ceil() as i32;
-            for pair in stroke.display_points.windows(2) {
-                let x0 = (pair[0].x - min_pt.x) as i32;
-                let y0 = (pair[0].y - min_pt.y) as i32;
-                let x1 = (pair[1].x - min_pt.x) as i32;
-                let y1 = (pair[1].y - min_pt.y) as i32;
-                draw_thick_line_rgba(&mut img, x0, y0, x1, y1, boosted_half_thick.max(2), col);
+            let radius = boosted_half_thick.max(2);
+            if stroke.display_points.len() == 1 {
+                let x0 = (stroke.display_points[0].x - min_pt.x).round() as i32;
+                let y0 = (stroke.display_points[0].y - min_pt.y).round() as i32;
+                draw_thick_line_rgba(&mut inner, x0, y0, x0, y0, radius, col);
+            } else {
+                for pair in stroke.display_points.windows(2) {
+                    let x0 = (pair[0].x - min_pt.x).round() as i32;
+                    let y0 = (pair[0].y - min_pt.y).round() as i32;
+                    let x1 = (pair[1].x - min_pt.x).round() as i32;
+                    let y1 = (pair[1].y - min_pt.y).round() as i32;
+                    draw_thick_line_rgba(&mut inner, x0, y0, x1, y1, radius, col);
+                }
             }
         }
 
+        image::imageops::overlay(
+            &mut img,
+            &inner,
+            (quiet_pad + offset_x) as i64,
+            (quiet_pad + offset_y) as i64,
+        );
+
         let (final_img, out_w, out_h) = if w.max(h) > 1024 {
-            let scale = 1024.0_f32 / (w.max(h) as f32);
-            let nw = ((w as f32 * scale).round() as u32).max(1);
-            let nh = ((h as f32 * scale).round() as u32).max(1);
-            let resized = image::imageops::resize(
-                &img,
-                nw,
-                nh,
-                image::imageops::FilterType::Triangle,
-            );
-            (resized, nw, nh)
+            if light_ocr_mode && quiet_pad > 0 {
+                let inner_max = 1024_u32.saturating_sub(quiet_pad * 2).max(64);
+                let inner = image::imageops::crop_imm(
+                    &img,
+                    quiet_pad,
+                    quiet_pad,
+                    content_w,
+                    content_h,
+                )
+                .to_image();
+                let scale = inner_max as f32 / content_w.max(content_h).max(1) as f32;
+                let rw = ((content_w as f32 * scale).round() as u32).max(1);
+                let rh = ((content_h as f32 * scale).round() as u32).max(1);
+                let resized_inner =
+                    image::imageops::resize(&inner, rw, rh, image::imageops::FilterType::Triangle);
+                let fw = rw + quiet_pad * 2;
+                let fh = rh + quiet_pad * 2;
+                let mut padded =
+                    ImageBuffer::from_pixel(fw, fh, Rgba([255, 255, 255, 255]));
+                image::imageops::overlay(
+                    &mut padded,
+                    &resized_inner,
+                    quiet_pad as i64,
+                    quiet_pad as i64,
+                );
+                (padded, fw, fh)
+            } else {
+                let scale = 1024.0_f32 / (w.max(h) as f32);
+                let nw = ((w as f32 * scale).round() as u32).max(1);
+                let nh = ((h as f32 * scale).round() as u32).max(1);
+                let resized = image::imageops::resize(
+                    &img,
+                    nw,
+                    nh,
+                    image::imageops::FilterType::Triangle,
+                );
+                (resized, nw, nh)
+            }
         } else {
             (img, w, h)
         };
@@ -2023,6 +2138,7 @@ impl AirTeachApp {
             self.storage.get_cached_ai_response(&cache_key)
         {
             if !cached_text.trim().is_empty() {
+                let cached_msg_idx = self.chat_messages.len();
                 self.chat_messages.push(ChatMessage {
                     role: "model".to_string(),
                     text: format!("⚡ [Cache · {cached_model}]\n{cached_text}"),
@@ -2033,6 +2149,9 @@ impl AirTeachApp {
                     timestamp: now_str,
                 });
                 self.chat_streaming_active = false;
+                let _ = self.chat_event_tx.send(ChatStreamEvent::Completed {
+                    message_index: cached_msg_idx,
+                });
                 return;
             }
         }
@@ -2198,14 +2317,44 @@ impl AirTeachApp {
         let Some(region) = self.active_lasso_region.clone() else {
             return;
         };
+        if action == LassoQuickAction::BeautifyLatex {
+            self.pending_lasso_action = Some(LassoQuickAction::BeautifyLatex);
+            self.pending_ocr_reply.clear();
+            self.selection_rect_board = Some((region.min_pt, region.max_pt));
+            let crop_data = self.crop_selection_to_base64_png_with_mode(true);
+            self.selection_rect_board = None;
+            self.selection_anchor_board = None;
+
+            let b64_img = crop_data.map(|(b64, _, _)| b64);
+            let resolved_model = GeminiChatClient::resolve_model_id(&self.config.gemini_model);
+            let api_key = self.storage.get_decrypted_api_key(&self.config);
+            self.chat_streaming_active = true;
+            LocalAIManager::stream_with_hybrid_fallback_with_system(
+                &self.gemini_client,
+                self.config.ai_routing_mode,
+                self.active_local_provider.clone(),
+                self.config.local_endpoint.clone(),
+                self.config.local_model.clone(),
+                Vec::new(),
+                action.prompt().to_string(),
+                b64_img,
+                api_key,
+                resolved_model,
+                self.subject_mode,
+                None,
+                String::new(),
+                Some(LATEX_OCR_SYSTEM_PROMPT.to_string()),
+                ISOLATED_OCR_MESSAGE_INDEX,
+                self.chat_event_tx.clone(),
+            );
+            return;
+        }
         self.chat_drawer_open = true;
         self.pending_lasso_action = Some(action);
         self.selection_rect_board = Some((region.min_pt, region.max_pt));
         self.send_chat_message(action.prompt().to_string(), true);
-        if action != LassoQuickAction::BeautifyLatex {
-            self.active_lasso_region = None;
-            self.lasso_points.clear();
-        }
+        self.active_lasso_region = None;
+        self.lasso_points.clear();
         self.selection_rect_board = None;
         self.selection_anchor_board = None;
     }
@@ -2384,7 +2533,12 @@ impl AirTeachApp {
                             .collect();
                         if *smooth && px_pts.len() >= 3 {
                             let mut smoothed = Vec::with_capacity(px_pts.len() * 4);
-                            crate::core::stroke_engine::generate_cubic_bezier_spline_into(&px_pts, 4, &mut smoothed);
+                            crate::core::stroke_engine::catmull_rom_spline_into(
+                                &px_pts,
+                                4,
+                                0.5,
+                                &mut smoothed,
+                            );
                             if !smoothed.is_empty() {
                                 px_pts = smoothed;
                             }
@@ -2669,7 +2823,9 @@ impl AirTeachApp {
                     message_index,
                     delta,
                 } => {
-                    if let Some(msg) = self.chat_messages.get_mut(message_index) {
+                    if message_index == ISOLATED_OCR_MESSAGE_INDEX {
+                        self.pending_ocr_reply.push_str(&delta);
+                    } else if let Some(msg) = self.chat_messages.get_mut(message_index) {
                         msg.text.push_str(&delta);
                     }
                 }
@@ -2688,16 +2844,20 @@ impl AirTeachApp {
                 }
                 ChatStreamEvent::Completed { message_index } => {
                     self.chat_streaming_active = false;
-                    let raw_reply = self
-                        .chat_messages
-                        .get(message_index)
-                        .map(|m| m.text.clone())
-                        .unwrap_or_default();
+                    let raw_reply = if message_index == ISOLATED_OCR_MESSAGE_INDEX {
+                        std::mem::take(&mut self.pending_ocr_reply)
+                    } else {
+                        self.chat_messages
+                            .get(message_index)
+                            .map(|m| m.text.clone())
+                            .unwrap_or_default()
+                    };
                     let pending_lasso = self.pending_lasso_action.take();
-                    if pending_lasso == Some(LassoQuickAction::BeautifyLatex) {
+                    if pending_lasso == Some(LassoQuickAction::BeautifyLatex)
+                        || message_index == ISOLATED_OCR_MESSAGE_INDEX
+                    {
                         if let Some(region) = self.active_lasso_region.take() {
-                            let formula = extract_clean_beautified_formula(&raw_reply);
-                            let clean_formula = OutputSanitizer::sanitize_plain_text(&formula);
+                            let clean_formula = extract_clean_beautified_formula(&raw_reply);
                             if !clean_formula.is_empty() {
                                 self.ai_action_undo_stack
                                     .push((self.strokes.clone(), self.annotations.clone()));
@@ -2708,13 +2868,16 @@ impl AirTeachApp {
                                         region.min_pt.x + 8.0,
                                         region.min_pt.y + 8.0,
                                     ),
-                                    text: clean_formula.clone(),
+                                    text: clean_formula,
                                     is_latex: true,
                                     confidence: 1.0,
                                     color_rgba: self.current_ink_color,
                                 });
                             }
                             self.lasso_points.clear();
+                        }
+                        if message_index == ISOLATED_OCR_MESSAGE_INDEX {
+                            continue;
                         }
                     }
 
@@ -2772,9 +2935,15 @@ impl AirTeachApp {
                     error,
                 } => {
                     self.chat_streaming_active = false;
+                    self.pending_lasso_action = None;
                     self.api_connection_status = ApiConnectionStatus::Error;
                     self.api_status_detail_vi = error.clone();
-                    if let Some(msg) = self.chat_messages.get_mut(message_index) {
+                    if message_index == ISOLATED_OCR_MESSAGE_INDEX {
+                        self.pending_ocr_reply.clear();
+                        self.active_lasso_region = None;
+                        self.lasso_points.clear();
+                        self.last_snapped_shape_banner = format!("⚠ {error}");
+                    } else if let Some(msg) = self.chat_messages.get_mut(message_index) {
                         if msg.text.is_empty() {
                             msg.text = format!("⚠ {error}");
                         } else {
@@ -3565,5 +3734,428 @@ fn draw_thick_line_rgba(
             err += dx;
             y0 += sy;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai::ocr_engine::{normalize_ocr_image_dark_ink_on_white, render_strokes_dark_ink_on_white};
+
+    fn build_headless_app_for_crop_test() -> AirTeachApp {
+        let now = Instant::now();
+        let storage = LocalStorage::open_in_memory();
+        let config = AppConfig::default();
+        let (vision_req_tx, _vision_req_rx) = bounded::<VisionTaskReq>(2);
+        let (_vision_resp_tx, vision_resp_rx) = bounded::<VisionTaskResp>(2);
+        let (chat_event_tx, chat_event_rx) = unbounded::<ChatStreamEvent>();
+        let (api_health_tx, api_health_rx) = unbounded::<GeminiHealthCheckResult>();
+        let (local_discovery_tx, local_discovery_rx) = unbounded::<Vec<DiscoveredLocalServer>>();
+        let (stt_event_tx, stt_event_rx) = unbounded::<Result<TranscriptSegmentEvent, String>>();
+
+        AirTeachApp {
+            screen: AppScreen::LectureMode,
+            cold_start_ms: 1.0,
+            app_epoch: now,
+            storage,
+            config: config.clone(),
+            lecture_history: Vec::new(),
+            model_downloader: ModelDownloader::new(),
+            camera: CameraSubsystem::spawn(0, false, 24, false),
+            active_camera_index: 0,
+            camera_color_image: ColorImage::new([64, 48], BG_DARK),
+            camera_texture: None,
+            camera_raw_color_image: ColorImage::new([64, 48], BG_DARK),
+            camera_raw_texture: None,
+            calibration_modal_open: false,
+            camera_fps: 0.0,
+            camera_sharpness: 0.0,
+            camera_lighting_mode: LightingAdaptationMode::Normal,
+            camera_mean_luma: 0.0,
+            camera_overexposed_ratio: 0.0,
+            camera_quality_gate_passed: false,
+            camera_acquired: false,
+            camera_using_hardware: false,
+            camera_error_message: None,
+            camera_device_name: String::new(),
+            camera_resolution_label: String::new(),
+            last_two_hand_frame: TwoHandFrame::default(),
+            last_face_eyes_norm: None,
+            last_face_5pt_norm: None,
+            hud_right_trail: VecDeque::new(),
+            about_modal_open: false,
+            audio_recorder: AudioRecorder::new(),
+            recording_epoch: now,
+            replay_active: false,
+            replay_started_at: now,
+            replay_cursor_ms: 0,
+            replay_duration_ms: 0,
+            subtitles_engine: LiveSubtitlesEngine::new(),
+            stt_event_tx,
+            stt_event_rx,
+            face_auth: FaceAuthEngine::new(),
+            auth_tab_is_signup: false,
+            signup_step: 1,
+            signin_face_mode: false,
+            registered_users: Vec::new(),
+            selected_user_idx: 0,
+            signup_full_name: String::new(),
+            signup_username: String::new(),
+            signup_pin: String::new(),
+            signup_pin_confirm: String::new(),
+            signup_face_samples: Vec::new(),
+            signup_status_msg: String::new(),
+            logged_in_user_id: None,
+            logged_in_teacher_name: String::new(),
+            logged_in_username: String::new(),
+            slide_card_visible: true,
+            enrolled_face_embedding: Vec::new(),
+            enrolled_face_templates: Vec::new(),
+            last_live_face_embedding: [0.0; EMBEDDING_DIM],
+            last_live_face_vec: Vec::new(),
+            last_face_bbox_norm: None,
+            last_face_similarity: 0.0,
+            auto_face_unlock_enabled: false,
+            pin_input_buffer: String::new(),
+            auth_error_msg: String::new(),
+            gesture_fsm: GestureDebounceFsm::production(),
+            drawing_fsm: DrawingController4Tier::new(),
+            hud_mode: DrawingHudMode::Hover,
+            pen_lock_remaining_ms: 0.0,
+            last_undo_ms: -1e9,
+            gesture_state: DualHandGestureState {
+                left_gesture: LeftGesture::Idle,
+                right_gesture: RightGesture::Idle,
+                left_cursor_norm: None,
+                right_cursor_norm: None,
+                left_pinch_span: 0.0,
+                right_event: RightTransitionEvent::None,
+                no_hand_idle: true,
+                in_grace_period: false,
+                right_hold_progress: 1.0,
+            },
+            prev_left_hand_norm: None,
+            prev_left_pinch_span: None,
+            left_anchor_origin: Vec2::ZERO,
+            slides: vec![DocumentLoader::create_blank_board_slide()],
+            rag_index: SlideRagIndex::new(),
+            current_slide_idx: 0,
+            current_slide_texture: None,
+            slide_texture_dirty: false,
+            canvas_pan: Vec2::ZERO,
+            canvas_zoom: 1.0,
+            last_canvas_rect: None,
+            floating_toolbar_collapsed: false,
+            left_camera_dock_open: false,
+            active_tool: ActiveBoardTool::Pen,
+            current_ink_color: [0x00, 0xf5, 0xd4, 255],
+            current_stroke_thickness: 4.0,
+            stroke_engine: StrokeEngine::new(2.4, 6.5, 1.0, 1.8),
+            strokes: Vec::new(),
+            redo_strokes: Vec::new(),
+            redo_replace_flags: Vec::new(),
+            annotations: Vec::new(),
+            active_stroke_raw: Vec::new(),
+            finalize_scratch_points: Vec::new(),
+            render_scratch_pos2: Vec::new(),
+            stroke_latency_ms: 0.0,
+            last_snapped_shape_banner: String::new(),
+            last_snapped_shape_index: None,
+            last_snapped_toast_anchor: None,
+            last_snapped_toast_until_ms: -1e9,
+            prev_board_hand_present: false,
+            laser_pointer_board: None,
+            selection_anchor_board: None,
+            selection_rect_board: None,
+            lasso_points: Vec::new(),
+            active_lasso_region: None,
+            pending_lasso_action: None,
+            pending_ocr_reply: String::new(),
+            pending_low_confidence_confirmation: None,
+            ai_action_undo_stack: Vec::new(),
+            pending_ai_strokes: Vec::new(),
+            vision_req_tx,
+            vision_resp_rx,
+            perf_pipeline: PerformancePipeline::new(),
+            gemini_client: GeminiChatClient::new(),
+            discovered_local_servers: Vec::new(),
+            active_local_provider: String::new(),
+            local_discovery_tx,
+            local_discovery_rx,
+            api_connection_status: ApiConnectionStatus::Unconfigured,
+            api_status_detail_vi: String::new(),
+            api_test_in_flight: false,
+            api_health_tx,
+            api_health_rx,
+            subject_mode: SubjectAssistantMode::Math,
+            chat_drawer_open: false,
+            chat_messages: Vec::new(),
+            chat_input_draft: String::new(),
+            chat_streaming_active: false,
+            chat_event_tx,
+            chat_event_rx,
+            api_key_edit_buffer: String::new(),
+            show_api_key_plain: false,
+            new_pin_edit_buffer: String::new(),
+            settings_status_banner: String::new(),
+            vision_debug_hud_enabled: false,
+        }
+    }
+
+    #[test]
+    fn test_ocr_crop_dark_ink_on_white_quiet_border_and_max_dim() {
+        let strokes = vec![vec![
+            Point2D::new(50.0, 60.0),
+            Point2D::new(220.0, 60.0),
+        ]];
+        let img = render_strokes_dark_ink_on_white(
+            &strokes,
+            Point2D::new(40.0, 40.0),
+            Point2D::new(240.0, 90.0),
+            28,
+            2,
+        );
+        let norm = normalize_ocr_image_dark_ink_on_white(&img, 28, 320, 1024);
+        assert!(norm.width().max(norm.height()) <= 1024);
+        // Quiet border >= 24 px must remain pure white
+        for (bx, by) in [(4, 4), (norm.width() - 5, 4), (4, norm.height() - 5)] {
+            let p = norm.get_pixel(bx, by);
+            assert!(p[0] >= 250 && p[1] >= 250 && p[2] >= 250);
+        }
+    }
+
+    #[test]
+    fn test_app_crop_selection_to_base64_png_ocr_vs_slide_preservation() {
+        let mut app = build_headless_app_for_crop_test();
+        // Attach a colored non-blank slide under (60..980, 30..548)
+        let sw = 64_u32;
+        let sh = 64_u32;
+        let mut slide_rgba = Vec::with_capacity((sw * sh * 4) as usize);
+        for _ in 0..(sw * sh) {
+            slide_rgba.extend_from_slice(&[40, 110, 210, 255]);
+        }
+        app.slides = vec![SlidePage {
+            title: "Physics Lecture Slide".to_string(),
+            subtitle: String::new(),
+            subject_tag: "Physics".to_string(),
+            author: String::new(),
+            is_tutorial: false,
+            bullet_points: Vec::new(),
+            key_formula: String::new(),
+            width: sw,
+            height: sh,
+            rgba_bytes: slide_rgba,
+        }];
+        app.slide_card_visible = true;
+        app.selection_rect_board = Some((Point2D::new(100.0, 80.0), Point2D::new(300.0, 180.0)));
+        app.strokes.push(PersistedStroke {
+            timestamp_ms: 0,
+            raw_points: vec![Point2D::new(140.0, 130.0), Point2D::new(260.0, 130.0)],
+            display_points: vec![Point2D::new(140.0, 130.0), Point2D::new(260.0, 130.0)],
+            color_rgba: [0x00, 0xf5, 0xd4, 255],
+            thickness: 4.0,
+            snapped_shape: SnappedShape::Freehand,
+        });
+
+        // 1. BeautifyLatex over slide MUST render clean dark-ink-on-white with >= 24 px quiet border
+        app.pending_lasso_action = Some(LassoQuickAction::BeautifyLatex);
+        let (b64_ocr, w_ocr, h_ocr) = app.crop_selection_to_base64_png().expect("OCR crop");
+        assert!(w_ocr.max(h_ocr) <= 1024);
+        let raw_ocr = BASE64.decode(b64_ocr).unwrap();
+        let img_ocr = image::load_from_memory(&raw_ocr).unwrap().to_rgba8();
+        let border_px = img_ocr.get_pixel(6, 6);
+        assert!(border_px[0] >= 250 && border_px[1] >= 250 && border_px[2] >= 250);
+        let ink_px = img_ocr.get_pixel(w_ocr / 2, h_ocr / 2);
+        assert!(ink_px[0] <= 10 && ink_px[1] <= 10 && ink_px[2] <= 10);
+
+        // 2. SolveAi over slide MUST preserve underlying slide pixels verbatim
+        app.pending_lasso_action = Some(LassoQuickAction::SolveAi);
+        let (b64_slide, _ws, _hs) = app.crop_selection_to_base64_png().expect("Slide crop");
+        let raw_slide = BASE64.decode(b64_slide).unwrap();
+        let img_slide = image::load_from_memory(&raw_slide).unwrap().to_rgba8();
+        let bg_slide_px = img_slide.get_pixel(10, 10);
+        assert_eq!([bg_slide_px[0], bg_slide_px[1], bg_slide_px[2]], [40, 110, 210]);
+
+        app.camera.shutdown();
+        app.audio_recorder.shutdown();
+    }
+
+    #[test]
+    fn test_lasso_crop_filters_unselected_strokes_and_pads_small_bbox_pure_white() {
+        let mut app = build_headless_app_for_crop_test();
+        let poly = vec![
+            Point2D::new(100.0, 100.0),
+            Point2D::new(140.0, 100.0),
+            Point2D::new(140.0, 120.0),
+            Point2D::new(100.0, 120.0),
+            Point2D::new(100.0, 102.0),
+        ];
+        // Build a small 40x20 region (< 120x80)
+        app.active_lasso_region = Some(LassoSelectionRegion {
+            polygon: poly,
+            min_pt: Point2D::new(100.0, 100.0),
+            max_pt: Point2D::new(140.0, 120.0),
+        });
+        app.selection_rect_board = Some((Point2D::new(100.0, 100.0), Point2D::new(140.0, 120.0)));
+        // Selected stroke inside lasso
+        app.strokes.push(PersistedStroke {
+            timestamp_ms: 0,
+            raw_points: vec![Point2D::new(110.0, 110.0), Point2D::new(130.0, 110.0)],
+            display_points: vec![Point2D::new(110.0, 110.0), Point2D::new(130.0, 110.0)],
+            color_rgba: [0, 245, 212, 255],
+            thickness: 4.0,
+            snapped_shape: SnappedShape::Freehand,
+        });
+        // Unselected stroke sitting right in the 120x80 expansion & quiet border zone
+        app.strokes.push(PersistedStroke {
+            timestamp_ms: 1,
+            raw_points: vec![Point2D::new(155.0, 110.0), Point2D::new(235.0, 110.0)],
+            display_points: vec![Point2D::new(155.0, 110.0), Point2D::new(235.0, 110.0)],
+            color_rgba: [255, 0, 0, 255],
+            thickness: 6.0,
+            snapped_shape: SnappedShape::Freehand,
+        });
+
+        let (b64, w, h) = app
+            .crop_selection_to_base64_png_with_mode(true)
+            .expect("small lasso crop");
+        assert_eq!(w, 120 + 28 * 2);
+        assert_eq!(h, 80 + 28 * 2);
+        let raw = BASE64.decode(b64).unwrap();
+        let img = image::load_from_memory(&raw).unwrap().to_rgba8();
+
+        // Extra padded area at (quiet_pad + 100, h / 2) where unselected stroke at x=155 would be MUST be pure white
+        let outside_px = img.get_pixel(28 + 105, h / 2);
+        assert_eq!([outside_px[0], outside_px[1], outside_px[2]], [255, 255, 255]);
+        // Quiet border pixel MUST be pure white
+        let border_px = img.get_pixel(10, h / 2);
+        assert_eq!([border_px[0], border_px[1], border_px[2]], [255, 255, 255]);
+        // Selected stroke in center MUST be dark ink
+        let center_px = img.get_pixel(w / 2, h / 2);
+        assert!(center_px[0] <= 10 && center_px[1] <= 10 && center_px[2] <= 10);
+
+        app.camera.shutdown();
+        app.audio_recorder.shutdown();
+    }
+
+    #[test]
+    fn test_beautify_latex_isolated_ocr_no_chat_pollution_and_preserves_latex() {
+        let mut app = build_headless_app_for_crop_test();
+        let poly = vec![
+            Point2D::new(80.0, 80.0),
+            Point2D::new(260.0, 80.0),
+            Point2D::new(260.0, 180.0),
+            Point2D::new(80.0, 180.0),
+            Point2D::new(80.0, 82.0),
+        ];
+        app.active_lasso_region = LassoSelectionRegion::from_points(&poly, DEFAULT_LASSO_PADDING_PX);
+        app.strokes.push(PersistedStroke {
+            timestamp_ms: 0,
+            raw_points: vec![Point2D::new(120.0, 120.0), Point2D::new(220.0, 120.0)],
+            display_points: vec![Point2D::new(120.0, 120.0), Point2D::new(220.0, 120.0)],
+            color_rgba: [0, 245, 212, 255],
+            thickness: 4.0,
+            snapped_shape: SnappedShape::Freehand,
+        });
+
+        app.execute_lasso_quick_action(LassoQuickAction::BeautifyLatex);
+        assert!(
+            app.chat_messages.is_empty(),
+            "BeautifyLatex must NOT pollute chat_messages"
+        );
+        assert_eq!(app.pending_lasso_action, Some(LassoQuickAction::BeautifyLatex));
+
+        // Drain any immediate async event (e.g. missing API key in CI) and simulate isolated OCR stream completion
+        while app.chat_event_rx.try_recv().is_ok() {}
+        app.pending_lasso_action = Some(LassoQuickAction::BeautifyLatex);
+        app.active_lasso_region = LassoSelectionRegion::from_points(&poly, DEFAULT_LASSO_PADDING_PX);
+        let _ = app.chat_event_tx.send(ChatStreamEvent::TokenDelta {
+            message_index: ISOLATED_OCR_MESSAGE_INDEX,
+            delta: "```latex\n$$\\begin{cases}\nx = \\frac{-b}{2a} \\\\\ny > 0\n\\end{cases}$$\n```".to_string(),
+        });
+        let _ = app.chat_event_tx.send(ChatStreamEvent::Completed {
+            message_index: ISOLATED_OCR_MESSAGE_INDEX,
+        });
+        app.poll_chat_stream_events();
+
+        assert!(app.chat_messages.is_empty());
+        assert!(app.pending_lasso_action.is_none());
+        assert!(app.strokes.is_empty());
+        assert_eq!(app.annotations.len(), 1);
+        assert_eq!(
+            app.annotations[0].text,
+            "\\begin{cases}\nx = \\frac{-b}{2a} \\\\\ny > 0\n\\end{cases}"
+        );
+
+        app.camera.shutdown();
+        app.audio_recorder.shutdown();
+    }
+
+    #[test]
+    fn test_diamond_lasso_crop_and_beautify_latex_preserves_outside_bbox_corner_strokes() {
+        let mut app = build_headless_app_for_crop_test();
+        let diamond = vec![
+            Point2D::new(300.0, 200.0),
+            Point2D::new(400.0, 250.0),
+            Point2D::new(300.0, 300.0),
+            Point2D::new(200.0, 250.0),
+            Point2D::new(300.0, 200.0),
+        ];
+        let region =
+            LassoSelectionRegion::from_points(&diamond, DEFAULT_LASSO_PADDING_PX).unwrap();
+        app.active_lasso_region = Some(region.clone());
+        app.selection_rect_board = Some((region.min_pt, region.max_pt));
+
+        // Stroke 0: inside the diamond center
+        app.strokes.push(PersistedStroke {
+            timestamp_ms: 0,
+            raw_points: vec![Point2D::new(270.0, 250.0), Point2D::new(330.0, 250.0)],
+            display_points: vec![Point2D::new(270.0, 250.0), Point2D::new(330.0, 250.0)],
+            color_rgba: [0, 245, 212, 255],
+            thickness: 4.0,
+            snapped_shape: SnappedShape::Freehand,
+        });
+        // Stroke 1: inside the bounding rect top-left corner, OUTSIDE the diamond polygon
+        app.strokes.push(PersistedStroke {
+            timestamp_ms: 1,
+            raw_points: vec![Point2D::new(200.0, 200.0), Point2D::new(225.0, 200.0)],
+            display_points: vec![Point2D::new(200.0, 200.0), Point2D::new(225.0, 200.0)],
+            color_rgba: [255, 0, 0, 255],
+            thickness: 4.0,
+            snapped_shape: SnappedShape::Freehand,
+        });
+
+        let (b64, w, h) = app
+            .crop_selection_to_base64_png_with_mode(true)
+            .expect("diamond lasso crop");
+        let raw = BASE64.decode(b64).unwrap();
+        let img = image::load_from_memory(&raw).unwrap().to_rgba8();
+
+        // Center stroke inside diamond MUST be rendered dark
+        let center_px = img.get_pixel(w / 2, h / 2);
+        assert!(center_px[0] <= 10 && center_px[1] <= 10 && center_px[2] <= 10);
+
+        // Corner stroke outside diamond (around board (210, 200) -> relative to min_pt (182, 182) + quiet_pad 28 = (56, 46)) MUST be pure white
+        let corner_px = img.get_pixel(28 + (212 - 182), 28 + (200 - 182));
+        assert_eq!([corner_px[0], corner_px[1], corner_px[2]], [255, 255, 255]);
+
+        // BeautifyLatex completion MUST replace only the diamond stroke, preserving the corner stroke
+        app.pending_lasso_action = Some(LassoQuickAction::BeautifyLatex);
+        let _ = app.chat_event_tx.send(ChatStreamEvent::TokenDelta {
+            message_index: ISOLATED_OCR_MESSAGE_INDEX,
+            delta: "$x^2 + y^2 = 1$".to_string(),
+        });
+        let _ = app.chat_event_tx.send(ChatStreamEvent::Completed {
+            message_index: ISOLATED_OCR_MESSAGE_INDEX,
+        });
+        app.poll_chat_stream_events();
+
+        assert_eq!(app.annotations.len(), 1);
+        assert_eq!(app.annotations[0].text, "x^2 + y^2 = 1");
+        assert_eq!(app.strokes.len(), 1);
+        assert!((app.strokes[0].display_points[0].x - 200.0).abs() < 1e-3);
+
+        app.camera.shutdown();
+        app.audio_recorder.shutdown();
     }
 }

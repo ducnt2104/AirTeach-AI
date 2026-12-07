@@ -81,13 +81,13 @@ class Gesture3DConfig:
     pinch_enter_ratio: float = 0.28
     pinch_exit_ratio: float = 0.42
     palm_facing_min_z: float = 0.20
-    one_euro_min_cutoff: float = 1.45
-    one_euro_beta: float = 0.02
+    one_euro_min_cutoff: float = 2.4
+    one_euro_beta: float = 6.5
     one_euro_d_cutoff: float = 1.0
     voting_window_size: int = 7
     voting_min_votes: int = 3
     debounce_ms: float = 80.0
-    grace_period_ms: float = 160.0
+    grace_period_ms: float = 180.0
 
 
 @dataclass
@@ -258,10 +258,10 @@ def load_vision_config(config_path: Path | str | None = None) -> VisionConfig:
             g3.get("palm_facing_min_z"), 0.05, 0.65, cfg.gesture_3d.palm_facing_min_z
         )
         cfg.gesture_3d.one_euro_min_cutoff = _clamp_float(
-            g3.get("one_euro_min_cutoff"), 0.30, 5.0, cfg.gesture_3d.one_euro_min_cutoff
+            g3.get("one_euro_min_cutoff"), 0.30, 10.0, cfg.gesture_3d.one_euro_min_cutoff
         )
         cfg.gesture_3d.one_euro_beta = _clamp_float(
-            g3.get("one_euro_beta"), 0.001, 0.5, cfg.gesture_3d.one_euro_beta
+            g3.get("one_euro_beta"), 0.001, 20.0, cfg.gesture_3d.one_euro_beta
         )
         cfg.gesture_3d.one_euro_d_cutoff = _clamp_float(
             g3.get("one_euro_d_cutoff"), 0.20, 5.0, cfg.gesture_3d.one_euro_d_cutoff

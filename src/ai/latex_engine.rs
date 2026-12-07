@@ -6,8 +6,13 @@
 //!   rather than silently inserting an uncertain formula.
 //! - Zero hardcoded fake textbook formulas.
 
-use crate::ai::ocr_engine::ANTI_HALLUCINATION_CONFIDENCE_THRESHOLD;
+use crate::ai::ocr_engine::{
+    normalize_ocr_image_dark_ink_on_white, render_strokes_dark_ink_on_white,
+    ANTI_HALLUCINATION_CONFIDENCE_THRESHOLD, DEFAULT_OCR_QUIET_BORDER_PX,
+};
 use crate::core::stroke_engine::Point2D;
+use image::{imageops::FilterType, ImageBuffer, Rgba, RgbaImage};
+use ndarray::Array4;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
@@ -109,5 +114,91 @@ impl LatexEngine {
             region_min,
             region_max,
         }
+    }
+
+    /// Preprocess handwritten math strokes into a dark-ink-on-white letterboxed NCHW tensor
+    /// `[1, 1, target_h, target_w]` normalized to `[-1.0, 1.0]` (`+1.0` = white paper, `-1.0` = black ink).
+    pub fn preprocess_strokes_to_latex_nchw(
+        &self,
+        strokes_in_region: &[Vec<Point2D>],
+        region_min: Point2D,
+        region_max: Point2D,
+        target_w: u32,
+        target_h: u32,
+    ) -> Array4<f32> {
+        let img = render_latex_strokes_dark_ink_on_white(
+            strokes_in_region,
+            region_min,
+            region_max,
+            DEFAULT_OCR_QUIET_BORDER_PX,
+        );
+        let tw = target_w.max(32);
+        let th = target_h.max(32);
+        let scale = (tw as f32 / img.width().max(1) as f32)
+            .min(th as f32 / img.height().max(1) as f32);
+        let rw = ((img.width() as f32 * scale).round() as u32).clamp(1, tw);
+        let rh = ((img.height() as f32 * scale).round() as u32).clamp(1, th);
+        let resized = image::imageops::resize(&img, rw, rh, FilterType::Triangle);
+
+        let mut canvas = ImageBuffer::from_pixel(tw, th, Rgba([255, 255, 255, 255]));
+        let ox = ((tw - rw) / 2) as i64;
+        let oy = ((th - rh) / 2) as i64;
+        image::imageops::overlay(&mut canvas, &resized, ox, oy);
+
+        let mut tensor = Array4::<f32>::from_elem((1, 1, th as usize, tw as usize), 1.0);
+        for y in 0..th {
+            for x in 0..tw {
+                let px = canvas.get_pixel(x, y);
+                let luma = 0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32;
+                tensor[[0, 0, y as usize, x as usize]] = (luma / 127.5) - 1.0;
+            }
+        }
+        tensor
+    }
+}
+
+/// Normalize an RGBA formula crop to dark-ink-on-white padded paper (`>= 24 px` quiet border).
+pub fn normalize_latex_image_dark_ink_on_white(
+    img: &RgbaImage,
+    quiet_pad_px: u32,
+    min_short_edge_px: u32,
+    max_long_edge_px: u32,
+) -> RgbaImage {
+    normalize_ocr_image_dark_ink_on_white(img, quiet_pad_px, min_short_edge_px, max_long_edge_px)
+}
+
+/// Render handwritten formula strokes onto pure `#FFFFFF` paper with `#000000` ink (`>= 24 px` quiet border).
+pub fn render_latex_strokes_dark_ink_on_white(
+    strokes_in_region: &[Vec<Point2D>],
+    region_min: Point2D,
+    region_max: Point2D,
+    quiet_pad_px: u32,
+) -> RgbaImage {
+    render_strokes_dark_ink_on_white(strokes_in_region, region_min, region_max, quiet_pad_px, 2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_latex_preprocessing_dark_ink_on_white() {
+        let engine = LatexEngine { ort_session: None };
+        let strokes = vec![
+            vec![Point2D::new(20.0, 20.0), Point2D::new(80.0, 20.0)],
+            vec![Point2D::new(10.0, 40.0), Point2D::new(90.0, 40.0)],
+            vec![Point2D::new(25.0, 60.0), Point2D::new(75.0, 60.0)],
+        ];
+        let tensor = engine.preprocess_strokes_to_latex_nchw(
+            &strokes,
+            Point2D::new(0.0, 0.0),
+            Point2D::new(100.0, 80.0),
+            224,
+            96,
+        );
+        assert_eq!(tensor.shape(), &[1, 1, 96, 224]);
+        assert!(tensor[[0, 0, 2, 2]] > 0.9);
+        let min_val = tensor.iter().copied().fold(f32::INFINITY, f32::min);
+        assert!(min_val < -0.5);
     }
 }

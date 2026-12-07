@@ -144,6 +144,12 @@ pub const PEDAGOGICAL_INSPECTOR_SYSTEM_PROMPT: &str =
      (2) Chỉ ra chính xác từng dòng/bước sai nếu có kèm nhận xét sư phạm nhẹ nhàng, dễ hiểu; \
      (3) Cung cấp lời giải từng bước (step-by-step derivation) đúng chuẩn kèm định dạng LaTeX.";
 
+pub const LATEX_OCR_SYSTEM_PROMPT: &str =
+    "You are a precise mathematical handwriting and LaTeX OCR engine. \
+     Transcribe ONLY the exact mathematical expression or text visible in the image as clean LaTeX or plain math text. \
+     Preserve multi-line environments (such as \\begin{cases}...\\end{cases} or \\begin{aligned}...\\end{aligned}) when present. \
+     Return ONLY the expression itself with zero explanation, zero commentary, and zero whiteboard_actions JSON.";
+
 /// 3 Specialized Pedagogical Modes for Module 4 ("Analyze Board & Lecture").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PedagogicalAnalysisMode {
@@ -816,9 +822,40 @@ impl GeminiChatClient {
         message_index: usize,
         event_tx: Sender<ChatStreamEvent>,
     ) {
+        self.stream_completion_with_custom_system(
+            api_key,
+            model_name,
+            subject,
+            user_prompt,
+            slide_rag_context,
+            base64_png_selection,
+            use_structured_json,
+            cache_key,
+            None,
+            message_index,
+            event_tx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_completion_with_custom_system(
+        &self,
+        api_key: String,
+        model_name: String,
+        subject: SubjectAssistantMode,
+        user_prompt: String,
+        slide_rag_context: Option<String>,
+        base64_png_selection: Option<String>,
+        use_structured_json: bool,
+        cache_key: String,
+        custom_system_prompt: Option<String>,
+        message_index: usize,
+        event_tx: Sender<ChatStreamEvent>,
+    ) {
         let client = self.http_client.clone();
         self.runtime.spawn(async move {
             let _ = event_tx.send(ChatStreamEvent::Started { message_index });
+            let raw_ocr_mode = custom_system_prompt.is_some();
 
             let trimmed_key = Self::resolve_api_key(&api_key);
             if trimmed_key.is_empty() {
@@ -826,6 +863,13 @@ impl GeminiChatClient {
                     status: ApiConnectionStatus::Unconfigured,
                     message: "Chưa cấu hình GEMINI_API_KEY".to_string(),
                 });
+                if raw_ocr_mode {
+                    let _ = event_tx.send(ChatStreamEvent::Error {
+                        message_index,
+                        error: "Chưa cấu hình GEMINI_API_KEY cho OCR LaTeX.".to_string(),
+                    });
+                    return;
+                }
                 let offline_msg = Self::build_offline_fallback_response(
                     subject,
                     &user_prompt,
@@ -882,12 +926,18 @@ impl GeminiChatClient {
                 })
             };
 
+            let system_parts = if let Some(ref custom_sys) = custom_system_prompt {
+                vec![json!({ "text": custom_sys })]
+            } else {
+                vec![
+                    json!({ "text": PEDAGOGICAL_INSPECTOR_SYSTEM_PROMPT }),
+                    json!({ "text": subject.system_prompt() }),
+                ]
+            };
+
             let payload = json!({
                 "system_instruction": {
-                    "parts": [
-                        { "text": PEDAGOGICAL_INSPECTOR_SYSTEM_PROMPT },
-                        { "text": subject.system_prompt() }
-                    ]
+                    "parts": system_parts
                 },
                 "contents": [
                     {
@@ -1078,6 +1128,13 @@ impl GeminiChatClient {
                     status: ApiConnectionStatus::Error,
                     message: last_err_str.clone(),
                 });
+                if raw_ocr_mode {
+                    let _ = event_tx.send(ChatStreamEvent::Error {
+                        message_index,
+                        error: last_err_str,
+                    });
+                    return;
+                }
                 let offline_msg = Self::build_offline_fallback_response(
                     subject,
                     &user_prompt,
@@ -1129,7 +1186,11 @@ impl GeminiChatClient {
                                                 part.get("text").and_then(|t| t.as_str())
                                             {
                                                 chunk_count += 1;
-                                                let safe_delta = stream_sanitizer.feed(text_delta);
+                                                let safe_delta = if raw_ocr_mode {
+                                                    text_delta.to_string()
+                                                } else {
+                                                    stream_sanitizer.feed(text_delta)
+                                                };
                                                 if !safe_delta.is_empty() {
                                                     accumulated_text.push_str(&safe_delta);
                                                     let _ = event_tx.send(
@@ -1156,13 +1217,15 @@ impl GeminiChatClient {
                 }
             }
 
-            let tail = stream_sanitizer.flush();
-            if !tail.is_empty() {
-                accumulated_text.push_str(&tail);
-                let _ = event_tx.send(ChatStreamEvent::TokenDelta {
-                    message_index,
-                    delta: tail,
-                });
+            if !raw_ocr_mode {
+                let tail = stream_sanitizer.flush();
+                if !tail.is_empty() {
+                    accumulated_text.push_str(&tail);
+                    let _ = event_tx.send(ChatStreamEvent::TokenDelta {
+                        message_index,
+                        delta: tail,
+                    });
+                }
             }
 
             let elapsed_s = sse_start.elapsed().as_secs_f32().max(0.05);
@@ -1174,7 +1237,7 @@ impl GeminiChatClient {
                 tokens_per_sec: tps,
             });
 
-            if !cache_key.is_empty() && !accumulated_text.trim().is_empty() {
+            if !raw_ocr_mode && !cache_key.is_empty() && !accumulated_text.trim().is_empty() {
                 let _ = event_tx.send(ChatStreamEvent::CacheStore {
                     cache_key,
                     model_id: used_model,

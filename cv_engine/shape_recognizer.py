@@ -149,17 +149,29 @@ def rdp_simplify(pts: Sequence[Point2D], epsilon: float) -> List[Point2D]:
     return [pts[i] for i in range(n) if keep[i]]
 
 
-def resample_arc_length(pts: Sequence[Point2D], n: int = RESAMPLE_N) -> List[Point2D]:
-    """Resample polyline into exactly N equidistant points by cumulative arc length (Rust accelerated)."""
+def resample_arc_length(
+    pts: Sequence[Point2D],
+    n: int = RESAMPLE_N,
+    *,
+    step_px: Optional[float] = None,
+) -> List[Point2D]:
+    """Resample polyline into N equidistant points or uniform `step_px` spacing by arc length (Rust accelerated)."""
     if not pts:
         return []
+    if step_px is not None:
+        if len(pts) == 1:
+            return [(float(pts[0][0]), float(pts[0][1]))]
+        total_len_step = polyline_length(pts)
+        if total_len_step < 1e-6:
+            return [(float(pts[0][0]), float(pts[0][1]))]
+        n = max(2, int(round(total_len_step / max(0.5, float(step_px)))) + 1)
     if len(pts) == 1 or n <= 1:
-        return [pts[0]] * max(1, n)
+        return [(float(pts[0][0]), float(pts[0][1]))] * max(1, n)
     fast = resample_arc_length_fast(pts, n)
     if fast is not None:
         return fast
 
-    work = [tuple(p) for p in pts]
+    work = [(float(p[0]), float(p[1])) for p in pts]
     total_len = polyline_length(work)
     if total_len < 1e-6:
         return [work[0]] * n
@@ -189,40 +201,214 @@ def resample_arc_length(pts: Sequence[Point2D], n: int = RESAMPLE_N) -> List[Poi
     return out[:n]
 
 
-def catmull_rom_spline(pts: Sequence[Point2D], subdivisions: int = 8) -> List[Point2D]:
-    """Centripetal-safe Catmull-Rom spline for smooth freehand curves / handwriting (Rust accelerated)."""
-    fast = catmull_rom_spline_fast(pts, max(3, subdivisions), alpha=0.5)
+def catmull_rom_spline(
+    pts: Sequence[Point2D],
+    subdivisions: int = 8,
+    alpha: float = 0.5,
+    *,
+    samples_per_segment: Optional[int] = None,
+) -> List[Point2D]:
+    """Barry-Goldman centripetal Catmull-Rom spline (`alpha=0.5` default) for smooth freehand curves."""
+    eff_sub = int(samples_per_segment) if samples_per_segment is not None else int(subdivisions)
+    alpha_c = max(0.0, min(1.0, float(alpha))) if math.isfinite(float(alpha)) else 0.5
+    fast = catmull_rom_spline_fast(pts, max(3, eff_sub), alpha=alpha_c)
     if fast is not None:
         return fast
-    clean = deduplicate_points(pts, min_step=1.0)
+    clean: List[Point2D] = []
+    for p in pts:
+        px, py = float(p[0]), float(p[1])
+        if not (math.isfinite(px) and math.isfinite(py)):
+            continue
+        if clean:
+            dx = px - clean[-1][0]
+            dy = py - clean[-1][1]
+            if dx * dx + dy * dy < 1e-8:
+                continue
+        clean.append((px, py))
     if len(clean) < 3:
         return clean
+
+    def _lerp_t(a: Point2D, b: Point2D, ta: float, tb: float, tc: float) -> Point2D:
+        denom = tb - ta
+        if abs(denom) < 1e-12:
+            return a
+        w1 = (tb - tc) / denom
+        w2 = (tc - ta) / denom
+        return (w1 * a[0] + w2 * b[0], w1 * a[1] + w2 * b[1])
+
     out: List[Point2D] = [clean[0]]
     n = len(clean)
-    sub = max(3, subdivisions)
+    sub = max(3, eff_sub)
     for i in range(n - 1):
-        p0 = clean[i - 1] if i > 0 else clean[i]
         p1 = clean[i]
         p2 = clean[i + 1]
-        p3 = clean[i + 2] if (i + 2) < n else clean[n - 1]
+        p0 = clean[i - 1] if i > 0 else (2.0 * p1[0] - p2[0], 2.0 * p1[1] - p2[1])
+        p3 = clean[i + 2] if (i + 2) < n else (2.0 * p2[0] - p1[0], 2.0 * p2[1] - p1[1])
+
+        dt01 = max(1e-4, math.hypot(p1[0] - p0[0], p1[1] - p0[1])) ** alpha_c
+        dt12 = max(1e-4, math.hypot(p2[0] - p1[0], p2[1] - p1[1])) ** alpha_c
+        dt23 = max(1e-4, math.hypot(p3[0] - p2[0], p3[1] - p2[1])) ** alpha_c
+
+        t0 = 0.0
+        t1 = t0 + dt01
+        t2 = t1 + dt12
+        t3 = t2 + dt23
+
         for s in range(1, sub + 1):
-            t = s / float(sub)
-            t2 = t * t
-            t3 = t2 * t
-            x = 0.5 * (
-                (2.0 * p1[0])
-                + (-p0[0] + p2[0]) * t
-                + (2.0 * p0[0] - 5.0 * p1[0] + 4.0 * p2[0] - p3[0]) * t2
-                + (-p0[0] + 3.0 * p1[0] - 3.0 * p2[0] + p3[0]) * t3
-            )
-            y = 0.5 * (
-                (2.0 * p1[1])
-                + (-p0[1] + p2[1]) * t
-                + (2.0 * p0[1] - 5.0 * p1[1] + 4.0 * p2[1] - p3[1]) * t2
-                + (-p0[1] + 3.0 * p1[1] - 3.0 * p2[1] + p3[1]) * t3
-            )
-            out.append((x, y))
+            t = t1 + (float(s) / float(sub)) * (t2 - t1)
+            a1 = _lerp_t(p0, p1, t0, t1, t)
+            a2 = _lerp_t(p1, p2, t1, t2, t)
+            a3 = _lerp_t(p2, p3, t2, t3, t)
+            b1 = _lerp_t(a1, a2, t0, t2, t)
+            b2 = _lerp_t(a2, a3, t1, t3, t)
+            out.append(_lerp_t(b1, b2, t1, t2, t))
     return out
+
+
+def normalize_handwriting_stroke(
+    points: Sequence[Point2D],
+    corner_angle_deg: float = 38.0,
+    resample_step_px: float = 3.0,
+) -> List[Point2D]:
+    """
+    Corner-preserving handwriting normalization pipeline:
+    1. Deduplicate points closer than `0.75 px`.
+    2. Detect sharp corners where exterior turn angle >= `corner_angle_deg` (`38.0 deg`).
+    3. Apply 3-tap `[0.25, 0.5, 0.25]` denoising ONLY to non-corner interior points
+       (endpoints and sharp corners stay pinned at `0 px` shift).
+    4. Split at sharp corners into sub-segments, arc-length resample at uniform spacing,
+       and apply Centripetal Catmull-Rom (`alpha=0.5`, `subdivisions=3`) per segment
+       without tangent bleeding across corners, then re-join cleanly.
+    """
+    finite_pts = [
+        (float(p[0]), float(p[1]))
+        for p in points
+        if math.isfinite(float(p[0])) and math.isfinite(float(p[1]))
+    ]
+    clean = deduplicate_points(finite_pts, min_step=0.75)
+    n = len(clean)
+    if n <= 2:
+        return clean
+
+    angle_thresh = max(10.0, min(170.0, float(corner_angle_deg)))
+    local_turns = [0.0] * n
+    is_corner = [False] * n
+
+    def _turn_deg(v1: Point2D, v2: Point2D) -> float:
+        n1 = math.hypot(v1[0], v1[1])
+        n2 = math.hypot(v2[0], v2[1])
+        if n1 < 1e-6 or n2 < 1e-6:
+            return 0.0
+        dot = max(-1.0, min(1.0, (v1[0] * v2[0] + v1[1] * v2[1]) / (n1 * n2)))
+        return math.degrees(math.acos(dot))
+
+    for i in range(1, n - 1):
+        v_in_loc = (clean[i][0] - clean[i - 1][0], clean[i][1] - clean[i - 1][1])
+        v_out_loc = (clean[i + 1][0] - clean[i][0], clean[i + 1][1] - clean[i][1])
+        t_loc = _turn_deg(v_in_loc, v_out_loc)
+        local_turns[i] = t_loc
+        if t_loc < angle_thresh:
+            continue
+
+        # Multi-step chord + flanking-leg verification avoids pinning 1-point micro-jitter as a corner
+        b2 = max(0, i - 2)
+        f2 = min(n - 1, i + 2)
+        v_in_2 = (clean[i][0] - clean[b2][0], clean[i][1] - clean[b2][1])
+        v_out_2 = (clean[f2][0] - clean[i][0], clean[f2][1] - clean[i][1])
+        t_2step = _turn_deg(v_in_2, v_out_2)
+        d_in = math.hypot(v_in_loc[0], v_in_loc[1])
+        d_out = math.hypot(v_out_loc[0], v_out_loc[1])
+
+        if 3 <= i <= n - 4:
+            v_leg_in = (clean[i - 1][0] - clean[i - 3][0], clean[i - 1][1] - clean[i - 3][1])
+            v_leg_out = (clean[i + 3][0] - clean[i + 1][0], clean[i + 3][1] - clean[i + 1][1])
+            t_leg = _turn_deg(v_leg_in, v_leg_out)
+            flank_l1 = _turn_deg(
+                (clean[i - 2][0] - clean[i - 3][0], clean[i - 2][1] - clean[i - 3][1]),
+                (clean[i - 1][0] - clean[i - 2][0], clean[i - 1][1] - clean[i - 2][1]),
+            )
+            flank_l2 = _turn_deg(
+                (clean[i - 1][0] - clean[i - 2][0], clean[i - 1][1] - clean[i - 2][1]),
+                v_in_loc,
+            )
+            flank_r1 = _turn_deg(
+                v_out_loc,
+                (clean[i + 2][0] - clean[i + 1][0], clean[i + 2][1] - clean[i + 1][1]),
+            )
+            flank_r2 = _turn_deg(
+                (clean[i + 2][0] - clean[i + 1][0], clean[i + 2][1] - clean[i + 1][1]),
+                (clean[i + 3][0] - clean[i + 2][0], clean[i + 3][1] - clean[i + 2][1]),
+            )
+            has_flank_corner = max(flank_l1, flank_l2, flank_r1, flank_r2) >= angle_thresh
+            strong_tight_turn = (t_loc >= max(55.0, 1.4 * angle_thresh)) and (t_2step >= 0.72 * angle_thresh)
+            sparse_leg_turn = (min(d_in, d_out) >= 8.0) and (t_loc >= max(55.0, 1.4 * angle_thresh))
+            is_true_corner = (
+                (t_2step >= 0.72 * angle_thresh and (t_leg >= 0.65 * angle_thresh or has_flank_corner))
+                or strong_tight_turn
+                or sparse_leg_turn
+            )
+        elif i in (1, n - 2):
+            is_true_corner = True
+        else:
+            is_true_corner = (t_2step >= 0.72 * angle_thresh) or (
+                min(d_in, d_out) >= 8.0 and t_loc >= max(55.0, 1.4 * angle_thresh)
+            )
+
+        if is_true_corner:
+            is_corner[i] = True
+
+    # Non-max suppression only when adjacent corner vertices are within 6.0 px (jitter cluster on one vertex)
+    for i in range(1, n - 2):
+        if is_corner[i] and is_corner[i + 1]:
+            if math.hypot(clean[i + 1][0] - clean[i][0], clean[i + 1][1] - clean[i][1]) <= 6.0:
+                if local_turns[i] >= local_turns[i + 1]:
+                    is_corner[i + 1] = False
+                else:
+                    is_corner[i] = False
+
+    # 3-tap [0.25, 0.5, 0.25] denoising ONLY on non-corner interior points
+    denoised: List[Point2D] = list(clean)
+    for i in range(1, n - 1):
+        if is_corner[i]:
+            continue
+        px = 0.25 * clean[i - 1][0] + 0.5 * clean[i][0] + 0.25 * clean[i + 1][0]
+        py = 0.25 * clean[i - 1][1] + 0.5 * clean[i][1] + 0.25 * clean[i + 1][1]
+        denoised[i] = (px, py)
+
+    # Split at pinned corners into independent sub-segments
+    split_indices = [0] + [i for i in range(1, n - 1) if is_corner[i]] + [n - 1]
+    step = max(2.0, min(6.0, float(resample_step_px)))
+    out: List[Point2D] = []
+
+    for seg_i in range(len(split_indices) - 1):
+        s_idx = split_indices[seg_i]
+        e_idx = split_indices[seg_i + 1]
+        seg = denoised[s_idx : e_idx + 1]
+        if len(seg) < 2:
+            continue
+        p_start = seg[0]
+        p_end = seg[-1]
+        seg_len = polyline_length(seg)
+        if seg_len >= step * 1.5 and len(seg) >= 3:
+            resampled = resample_arc_length(seg, step_px=step)
+            resampled[0] = p_start
+            resampled[-1] = p_end
+        else:
+            resampled = list(seg)
+
+        if len(resampled) >= 3:
+            smoothed = catmull_rom_spline(resampled, subdivisions=3, alpha=0.5)
+            smoothed[0] = p_start
+            smoothed[-1] = p_end
+        else:
+            smoothed = resampled
+
+        if not out:
+            out.extend(smoothed)
+        else:
+            out.extend(smoothed[1:])
+
+    return out if out else denoised
 
 
 def _pca_2d(pts: Sequence[Point2D]) -> Tuple[Point2D, float, float, Point2D]:

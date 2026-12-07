@@ -235,7 +235,12 @@ from cv_engine.performance_pipeline import (
     StaggeredInferenceScheduler,
     compute_cv_tracking_size,
 )
-from cv_engine.shape_recognizer import beautify_stroke, catmull_rom_spline, resample_arc_length
+from cv_engine.shape_recognizer import (
+    beautify_stroke,
+    catmull_rom_spline,
+    normalize_handwriting_stroke,
+    resample_arc_length,
+)
 from cv_engine.whiteboard_agent import (
     WhiteboardAction,
     WhiteboardAgent,
@@ -697,8 +702,8 @@ class VisionInferenceWorker(QThread):
             grace_period_sec=max(0.14, vcfg.gesture_3d.grace_period_ms / 1000.0),
             voting_window_size=vcfg.gesture_3d.voting_window_size,
             voting_min_votes=vcfg.gesture_3d.voting_min_votes,
-            one_euro_min_cutoff=0.8,
-            one_euro_beta=0.04,
+            one_euro_min_cutoff=vcfg.gesture_3d.one_euro_min_cutoff,
+            one_euro_beta=vcfg.gesture_3d.one_euro_beta,
             one_euro_d_cutoff=vcfg.gesture_3d.one_euro_d_cutoff,
             min_hold_sec=0.120,
             model_complexity=dyn_complexity,
@@ -1070,10 +1075,11 @@ class VisionInferenceWorker(QThread):
                     else:
                         self._was_pinched = False
 
+                    is_drawing = pose_tag in ("PINCH", "INDEX")
                     nav_info = nav_detector.update(
                         primary,
                         suppress=dual_state.suppress_primary_drawing,
-                        is_drawing=self._was_pinched,
+                        is_drawing=is_drawing,
                         t_sec=now_mono,
                     )
                     if nav_info.get("swipe_direction"):
@@ -1127,20 +1133,19 @@ class VisionInferenceWorker(QThread):
                             est_dist_m = 1.80
 
                         exposure_ctrl.low_light_mean_luma = 84.0 if mean_luma_c < 95.0 else 72.0
+                        base_cutoff = float(vcfg.gesture_3d.one_euro_min_cutoff)
                         if est_dist_m >= 2.0:
                             hand_engine.min_detection_confidence = 0.30
                             hand_engine.roi_expand_factor = 2.4
                             hand_engine.roi_unsharp_strength = 0.85
-                            new_cutoff = 1.25
+                            new_cutoff = max(1.8, round(base_cutoff * 0.85, 2))
                         else:
                             hand_engine.min_detection_confidence = 0.35
                             hand_engine.roi_expand_factor = 2.2
                             hand_engine.roi_unsharp_strength = 0.65
-                            new_cutoff = 1.50
-                        hand_engine.left_fsm.cursor_filter.fx.min_cutoff = new_cutoff
-                        hand_engine.left_fsm.cursor_filter.fy.min_cutoff = new_cutoff
-                        hand_engine.right_fsm.cursor_filter.fx.min_cutoff = new_cutoff
-                        hand_engine.right_fsm.cursor_filter.fy.min_cutoff = new_cutoff
+                            new_cutoff = base_cutoff
+                        hand_engine.left_fsm.set_one_euro_min_cutoff(new_cutoff)
+                        hand_engine.right_fsm.set_one_euro_min_cutoff(new_cutoff)
 
                         self.calibration_done.emit({
                             "ok": True,
@@ -1484,6 +1489,8 @@ class HybridAiWorker(QThread):
         cloud_model: Optional[str] = None,
         structured_json: bool = False,
         include_board_tools: bool = True,
+        system_prompt: Optional[str] = None,
+        use_cache: bool = True,
     ) -> None:
         super().__init__()
         self.local_mgr = local_mgr
@@ -1494,19 +1501,27 @@ class HybridAiWorker(QThread):
         self.cloud_model = cloud_model
         self.structured_json = structured_json
         self.include_board_tools = include_board_tools
+        self.system_prompt = system_prompt
+        self.use_cache = bool(use_cache)
 
     def run(self) -> None:
         eff_prompt = self.prompt
         if self.include_board_tools and not self.structured_json:
             eff_prompt = f"{self.prompt}\n\n{WhiteboardAgent.build_tool_prompt_instruction()}"
+        hybrid_kwargs: Dict[str, Any] = {
+            "history": self.history,
+            "png_bytes": self.png_bytes,
+            "cloud_api_key": self.cloud_api_key,
+            "cloud_model": self.cloud_model,
+            "structured_json": self.structured_json,
+            "on_token": lambda tok: self.token_delta.emit(tok),
+            "use_cache": self.use_cache,
+        }
+        if self.system_prompt is not None:
+            hybrid_kwargs["system_prompt"] = self.system_prompt
         res = self.local_mgr.generate_hybrid(
             eff_prompt,
-            history=self.history,
-            png_bytes=self.png_bytes,
-            cloud_api_key=self.cloud_api_key,
-            cloud_model=self.cloud_model,
-            structured_json=self.structured_json,
-            on_token=lambda tok: self.token_delta.emit(tok),
+            **hybrid_kwargs,
         )
         self.finished_result.emit(res)
 
@@ -3633,7 +3648,7 @@ class SmartboardCanvas(QWidget):
         ).intersected(QRectF(0.0, 0.0, max(1.0, float(self.width())), max(1.0, float(self.height()))))
 
     def apply_60hz_extrapolated_cursor(self, cursor_norm: Tuple[float, float]) -> None:
-        """Ultra-low-latency 60Hz cursor/ink-tip updater driven between CV inference ticks."""
+        """Ultra-low-latency 60Hz cursor position updater driven between CV inference ticks."""
         if cursor_norm is None or len(cursor_norm) < 2:
             return
         sx = float(cursor_norm[0]) * max(1, self.width())
@@ -3643,12 +3658,6 @@ class SmartboardCanvas(QWidget):
         if old_pos is not None and math.hypot(new_pos.x() - old_pos.x(), new_pos.y() - old_pos.y()) < 0.6:
             return
         self.cursor_pos = new_pos
-        if self.hud_mode == DrawingHudMode.DRAWING:
-            bpt = self._map_board_to_page_canon(self._screen_to_board(new_pos), pick_page=False)
-            if not self.current_stroke or math.hypot(
-                bpt.x() - self.current_stroke[-1].x(), bpt.y() - self.current_stroke[-1].y()
-            ) >= 1.5:
-                self.current_stroke.append(bpt)
         dirty = self._cursor_dirty_rect(old_pos, new_pos, margin=max(90.0, self.dynamic_eraser_radius + 36.0))
         if dirty is not None and self.gesture_toast is None and self.shape_toast is None:
             self.update(dirty.toRect())
@@ -4130,7 +4139,7 @@ class SmartboardCanvas(QWidget):
                     for p in raw_pts
                 ]
                 if act.args.get("smooth", True) and len(px_pts) >= 3:
-                    px_pts = catmull_rom_spline(px_pts, samples_per_segment=4)
+                    px_pts = catmull_rom_spline(px_pts, subdivisions=4, alpha=0.5)
                 ink = QColor(str(act.args.get("color") or "#00F5D4"))
                 thick = float(max(1.5, min(14.0, float(act.args.get("strokeWidth") or 3.2))))
                 qpts = [QPointF(px, py) for (px, py) in px_pts]
@@ -4439,7 +4448,15 @@ class SmartboardCanvas(QWidget):
         elif is_pinch_active and self.hud_mode != DrawingHudMode.DRAWING and cursor_px is not None:
             sc = self._sync_legacy_into_scene()
             hit_obj = sc.hit_test(cursor_px[0], cursor_px[1], tolerance=max(18.0, 22.0 / max(0.25, self.zoom_scale)))
-            if hit_obj is not None and not hit_obj.locked:
+            can_grab_hit = (
+                hit_obj is not None
+                and not hit_obj.locked
+                and (
+                    self.active_tool == "SELECT"
+                    or hit_obj.obj_type in ("shape", "text", "sticky", "image")
+                )
+            )
+            if can_grab_hit:
                 sc.push_undo_snapshot()
                 sc.select_only(hit_obj.id)
                 self._cv_grab_obj_id = hit_obj.id
@@ -5179,12 +5196,14 @@ class SmartboardCanvas(QWidget):
                 self._lasso_dwell_ready = False
                 return
 
-            smooth_raw_xy = catmull_rom_spline(raw_xy, subdivisions=4)
+            smooth_raw_xy = normalize_handwriting_stroke(raw_xy, corner_angle_deg=38.0, resample_step_px=3.0)
             raw_qpts = [QPointF(x, y) for (x, y) in (smooth_raw_xy if len(smooth_raw_xy) >= 2 else raw_xy)]
 
             is_hi = self.active_tool == "HIGHLIGHTER"
             if via_cv and self.active_modifier_mode == "LINE_LOCK" and not is_hi and len(raw_xy) >= 2:
-                line_pts = resample_arc_length([raw_xy[0], raw_xy[-1]], step_px=12.0)
+                line_len = math.hypot(raw_xy[-1][0] - raw_xy[0][0], raw_xy[-1][1] - raw_xy[0][1])
+                line_n = max(2, min(128, int(round(line_len / 12.0)) + 1))
+                line_pts = resample_arc_length([raw_xy[0], raw_xy[-1]], n=line_n)
                 final_qpts = [QPointF(x, y) for (x, y) in (line_pts if len(line_pts) >= 2 else [raw_xy[0], raw_xy[-1]])]
                 is_geo = True
                 shape_type = "LINE"
@@ -5197,8 +5216,12 @@ class SmartboardCanvas(QWidget):
                 )
                 if should_beautify and len(raw_xy) >= 3:
                     shape_res = beautify_stroke(raw_xy, closed_gap_ratio=0.18, confidence_gate=conf_gate)
-                    final_qpts = [QPointF(x, y) for (x, y) in shape_res.beautified_points]
-                    is_geo = shape_res.is_geometric
+                    if shape_res.is_geometric:
+                        final_qpts = [QPointF(x, y) for (x, y) in shape_res.beautified_points]
+                        is_geo = True
+                    else:
+                        final_qpts = raw_qpts
+                        is_geo = False
                     shape_type = shape_res.shape_type
                     shape_label_vi = shape_res.shape_label_vi
                     confidence = shape_res.confidence
@@ -5364,38 +5387,181 @@ class SmartboardCanvas(QWidget):
         self._bump_scene()
         self.update()
 
-    def export_board_png(self, rect: Optional[QRectF] = None, enhance_crop: bool = False) -> Tuple[bytes, QPixmap]:
+    def _region_is_stroke_only_without_slide(self, rect: QRectF) -> bool:
+        """Return True when `rect` encloses handwritten strokes/shapes with no underlying slide/image content."""
+        if rect is None or rect.width() <= 1.0 or rect.height() <= 1.0:
+            return False
+        sc = self._sync_legacy_into_scene()
+        for obj in sc.objects:
+            if obj.obj_type == "image":
+                if QRectF(obj.x, obj.y, obj.w, obj.h).intersects(rect):
+                    return False
+
+        if self.slide_visible:
+            is_tut_first = bool((self.slides[0] if self.slides else {}).get("is_tutorial", False))
+            if (
+                self.continuous_scroll_mode
+                and self.lecture_doc is not None
+                and self.lecture_doc.page_count > 0
+                and not is_tut_first
+            ):
+                for _p_i, cont_r, _canon_r, _scale_r in self._compute_continuous_page_rects():
+                    draw_r = cont_r.translated(0.0, -self.doc_scroll_y)
+                    if draw_r.intersects(rect):
+                        return False
+            elif self.slides and 0 <= self.current_slide_idx < len(self.slides):
+                slide = self.slides[self.current_slide_idx]
+                is_tut = bool(slide.get("is_tutorial", False))
+                has_doc_page = (
+                    self.lecture_doc is not None
+                    and not is_tut
+                    and self.current_slide_idx < self.lecture_doc.page_count
+                )
+                pm_sl = slide.get("pixmap")
+                has_pm = pm_sl is not None and not pm_sl.isNull()
+                has_custom_slide = (not bool(slide.get("is_blank", False))) and (not is_tut)
+                if has_doc_page or has_pm or has_custom_slide:
+                    s_rect = self._compute_active_slide_rect()
+                    if s_rect.intersects(rect):
+                        return False
+
+        padded = rect.adjusted(-6.0, -6.0, 6.0, 6.0)
+        for obj in sc.objects:
+            if obj.obj_type in ("stroke", "shape") and not obj.is_highlighter:
+                if any(padded.contains(QPointF(px, py)) for (px, py) in obj.points):
+                    return True
+        if any(padded.contains(p) for p in self.current_stroke):
+            return True
+        return False
+
+    def _paint_light_ocr_scene(self, painter: QPainter, target_rect: QRectF) -> None:
+        """Render clean `#000000` ink (`width >= 3.0px`) on pure `#FFFFFF` paper with zero grid/HUD."""
+        painter.fillRect(target_rect, QColor("#FFFFFF"))
+        z = max(0.20, float(self.zoom_scale))
+        painter.save()
+        painter.translate(self.pan_x, self.pan_y)
+        painter.scale(z, z)
+
+        rendered_continuous = False
+        if (
+            self.continuous_scroll_mode
+            and self.lecture_doc is not None
+            and self.lecture_doc.page_count > 0
+            and not bool((self.slides[0] if self.slides else {}).get("is_tutorial", False))
+        ):
+            rendered_continuous = True
+            layout = self._compute_continuous_page_rects()
+            for p_i, cont_r, canon_r, scale_r in layout:
+                draw_r = cont_r.translated(0.0, -self.doc_scroll_y)
+                layer = self._ensure_slide_layer(p_i)
+                for s in layer.get("strokes") or []:
+                    pts = s.get("points") or []
+                    if len(pts) < 2 or bool(s.get("is_highlighter", False)):
+                        continue
+                    ink_w = max(3.0, float(s.get("thickness") or 3.0) * scale_r)
+                    painter.setPen(QPen(QColor("#000000"), ink_w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                    painter.setBrush(Qt.NoBrush)
+                    tpts = [
+                        QPointF(
+                            draw_r.left() + (p.x() - canon_r.left()) * scale_r,
+                            draw_r.top() + (p.y() - canon_r.top()) * scale_r,
+                        )
+                        for p in pts
+                    ]
+                    path = QPainterPath(tpts[0])
+                    for p in tpts[1:]:
+                        path.lineTo(p)
+                    painter.drawPath(path)
+
+        if not rendered_continuous:
+            sc = self._sync_legacy_into_scene()
+            for obj in sc.ordered_objects():
+                painter.save()
+                cx, cy = obj.center
+                if abs(obj.rotation) > 1e-3:
+                    painter.translate(cx, cy)
+                    painter.rotate(obj.rotation)
+                    painter.translate(-cx, -cy)
+                if obj.obj_type in ("stroke", "shape") and len(obj.points) >= 2:
+                    if obj.is_highlighter:
+                        painter.restore()
+                        continue
+                    ink_w = max(3.0, float(obj.thickness))
+                    painter.setPen(QPen(QColor("#000000"), ink_w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                    painter.setBrush(Qt.NoBrush)
+                    path = QPainterPath(QPointF(obj.points[0][0], obj.points[0][1]))
+                    for px, py in obj.points[1:]:
+                        path.lineTo(QPointF(px, py))
+                    painter.drawPath(path)
+                elif obj.obj_type in ("text", "sticky") and obj.text:
+                    box = QRectF(obj.x, obj.y, obj.w, obj.h)
+                    painter.setPen(QColor("#000000"))
+                    painter.setFont(QFont("Segoe UI", max(11, int(obj.font_size or 14)), QFont.DemiBold))
+                    painter.drawText(
+                        box.adjusted(8.0, 4.0, -8.0, -4.0),
+                        Qt.AlignTop | Qt.AlignLeft | Qt.TextWordWrap,
+                        obj.text,
+                    )
+                painter.restore()
+
+        if len(self.current_stroke) >= 2 and self.active_tool != "HIGHLIGHTER":
+            live_w = max(3.0, float(self.pen_thickness))
+            painter.setPen(QPen(QColor("#000000"), live_w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            painter.setBrush(Qt.NoBrush)
+            lpath = QPainterPath(self.current_stroke[0])
+            for pt_s in self.current_stroke[1:]:
+                lpath.lineTo(pt_s)
+            painter.drawPath(lpath)
+
+        painter.restore()
+
+    def export_board_png(
+        self,
+        rect: Optional[QRectF] = None,
+        enhance_crop: bool = False,
+        hide_grid: bool = False,
+        light_ocr_mode: bool = False,
+    ) -> Tuple[bytes, QPixmap]:
         # Render clean offscreen scene + live stroke without floating HUD/button overlays obscuring slide content
         w_out = max(640, int(self.width()))
         h_out = max(420, int(self.height()))
         full_pm = QPixmap(w_out, h_out)
         p_out = QPainter(full_pm)
         p_out.setRenderHint(QPainter.Antialiasing)
-        self._paint_static_scene(p_out)
-        if len(self.current_stroke) >= 2:
-            z = max(0.20, float(self.zoom_scale))
-            p_out.save()
-            p_out.translate(self.pan_x, self.pan_y)
-            p_out.scale(z, z)
-            is_hi_cur = self.active_tool == "HIGHLIGHTER"
-            live_col = QColor(self.highlighter_color if is_hi_cur else self.ink_color)
-            if is_hi_cur and live_col.alpha() > 120:
-                live_col.setAlpha(96)
-            live_thick = max(18, int(self.pen_thickness * 4)) if is_hi_cur else self.pen_thickness
-            p_out.setPen(
-                QPen(
-                    live_col,
-                    live_thick,
-                    Qt.SolidLine,
-                    Qt.FlatCap if is_hi_cur else Qt.RoundCap,
-                    Qt.RoundJoin,
+        if light_ocr_mode:
+            self._paint_light_ocr_scene(p_out, QRectF(0.0, 0.0, float(w_out), float(h_out)))
+        else:
+            orig_grid = self.grid_enabled
+            if hide_grid:
+                self.grid_enabled = False
+            try:
+                self._paint_static_scene(p_out)
+            finally:
+                self.grid_enabled = orig_grid
+            if len(self.current_stroke) >= 2:
+                z = max(0.20, float(self.zoom_scale))
+                p_out.save()
+                p_out.translate(self.pan_x, self.pan_y)
+                p_out.scale(z, z)
+                is_hi_cur = self.active_tool == "HIGHLIGHTER"
+                live_col = QColor(self.highlighter_color if is_hi_cur else self.ink_color)
+                if is_hi_cur and live_col.alpha() > 120:
+                    live_col.setAlpha(96)
+                live_thick = max(18, int(self.pen_thickness * 4)) if is_hi_cur else self.pen_thickness
+                p_out.setPen(
+                    QPen(
+                        live_col,
+                        live_thick,
+                        Qt.SolidLine,
+                        Qt.FlatCap if is_hi_cur else Qt.RoundCap,
+                        Qt.RoundJoin,
+                    )
                 )
-            )
-            lpath = QPainterPath(self.current_stroke[0])
-            for pt_s in self.current_stroke[1:]:
-                lpath.lineTo(pt_s)
-            p_out.drawPath(lpath)
-            p_out.restore()
+                lpath = QPainterPath(self.current_stroke[0])
+                for pt_s in self.current_stroke[1:]:
+                    lpath.lineTo(pt_s)
+                p_out.drawPath(lpath)
+                p_out.restore()
         p_out.end()
 
         if rect is not None and rect.width() > 16 and rect.height() > 16:
@@ -5410,8 +5576,11 @@ class SmartboardCanvas(QWidget):
         buf.open(QIODevice.WriteOnly)
         cropped_pm.save(buf, "PNG")
         raw_bytes = bytes(ba)
-        if enhance_crop:
-            compressed_bytes = enhance_lasso_crop_png(raw_bytes, max_dim=1024) or raw_bytes
+        if enhance_crop or light_ocr_mode:
+            compressed_bytes = (
+                enhance_lasso_crop_png(raw_bytes, max_dim=1024, invert_dark=bool(light_ocr_mode))
+                or raw_bytes
+            )
         else:
             compressed_bytes = compress_snapshot_png(raw_bytes, max_dim=1024) or raw_bytes
         return compressed_bytes, cropped_pm
@@ -5426,7 +5595,13 @@ class SmartboardCanvas(QWidget):
         rect = QRectF(p0, p1).normalized()
         if rect.width() < 15 or rect.height() < 15:
             return
-        png_bytes, cropped_pm = self.export_board_png(rect, enhance_crop=True)
+        use_light_ocr = self._region_is_stroke_only_without_slide(rect)
+        png_bytes, cropped_pm = self.export_board_png(
+            rect,
+            enhance_crop=True,
+            hide_grid=True,
+            light_ocr_mode=use_light_ocr,
+        )
         if open_bar_only and region is not None:
             self._show_lasso_action_bar(region)
             self.region_cropped_for_ai.emit(png_bytes, cropped_pm)
@@ -6326,7 +6501,12 @@ class AirTeachMainWindow(QMainWindow):
         self.ui_timer.timeout.connect(self._update_vu_meter)
         self.ui_timer.start(80)
 
-        self.extrapolator = Kinematic60HzExtrapolator(min_cutoff=0.8, beta=0.04, d_cutoff=1.0)
+        _g3_cfg = self.cam_worker.vision_cfg.gesture_3d
+        self.extrapolator = Kinematic60HzExtrapolator(
+            min_cutoff=max(8.0, float(_g3_cfg.one_euro_min_cutoff)),
+            beta=float(_g3_cfg.one_euro_beta),
+            d_cutoff=float(_g3_cfg.one_euro_d_cutoff),
+        )
         self.cursor_60hz_timer = QTimer(self)
         self.cursor_60hz_timer.timeout.connect(self._on_60hz_cursor_tick)
         self.cursor_60hz_timer.start(16)
@@ -7477,10 +7657,15 @@ class AirTeachMainWindow(QMainWindow):
         # Slide & Document Air-Navigation (evaluated BEFORE FSM so air-swipes NEVER erase ink!)
         nav_ev = pkt.get("nav_event")
         scroll_delta = float(pkt.get("scroll_delta_norm") or 0.0)
-        is_nav_frame = bool(
-            nav_ev in ("SLIDE_NEXT", "SLIDE_PREV", "SCROLL_DOWN", "SCROLL_UP", "ASK_SLIDE_AI")
-            or (abs(scroll_delta) > 1e-3 and self.canvas.continuous_scroll_mode)
-        )
+        if self.canvas.hud_mode == DrawingHudMode.DRAWING:
+            is_nav_frame = False
+            nav_ev = None
+            scroll_delta = 0.0
+        else:
+            is_nav_frame = bool(
+                nav_ev in ("SLIDE_NEXT", "SLIDE_PREV", "SCROLL_DOWN", "SCROLL_UP", "ASK_SLIDE_AI")
+                or (abs(scroll_delta) > 1e-3 and self.canvas.continuous_scroll_mode)
+            )
         fsm_pkt = dict(pkt, suppress_fsm_for_nav=True) if is_nav_frame else pkt
         fsm_upd = self.canvas.apply_cv_fsm_packet(fsm_pkt)
         hud_key = fsm_upd.hud_mode.value
@@ -8506,6 +8691,8 @@ class AirTeachMainWindow(QMainWindow):
             user_msg = "Hãy phân tích và tóm tắt chi tiết tệp đính kèm này."
         self.chat_input_edit.clear()
         self.right_dock.setVisible(True)
+        self._active_lasso_action = None
+        self._active_lasso_region = None
 
         # Tier 1: Fast Local Intent Parser (<5ms, instant board write/draw/clear) - only when no file attached
         if att is None:
@@ -8616,7 +8803,16 @@ class AirTeachMainWindow(QMainWindow):
         self._active_lasso_action = qact
         self._active_lasso_region = region
         rect = QRectF(region.bbox_x, region.bbox_y, region.bbox_w, region.bbox_h)
-        png_bytes, cropped_pm = self.canvas.export_board_png(rect, enhance_crop=True)
+        use_light_ocr = (
+            qact == LassoQuickAction.BEAUTIFY_LATEX
+            or self.canvas._region_is_stroke_only_without_slide(rect)
+        )
+        png_bytes, cropped_pm = self.canvas.export_board_png(
+            rect,
+            enhance_crop=True,
+            hide_grid=True,
+            light_ocr_mode=use_light_ocr,
+        )
         self.right_dock.setVisible(True)
         self.crop_preview_lbl.setVisible(True)
         self.crop_preview_lbl.setPixmap(
@@ -8689,15 +8885,28 @@ class AirTeachMainWindow(QMainWindow):
             free_regs = find_free_regions_normalized(self.canvas._occupied_rects(), canvas_sz, max_regions=3)
             eff_prompt = f"{prompt}\n\n{WhiteboardAgent.build_tool_prompt_instruction(canvas_size=canvas_sz, free_regions_norm=free_regs)}"
         eff_cloud_model = cloud_model if cloud_model is not None else self._selected_cloud_model()
+        is_latex_ocr = self._active_lasso_action == LassoQuickAction.BEAUTIFY_LATEX
+        worker_history = [] if is_latex_ocr else self.chat_history[-10:]
+        worker_use_cache = not is_latex_ocr
+        latex_ocr_system_prompt = (
+            "You are a precision handwriting-to-LaTeX OCR engine. "
+            "Transcribe ONLY the handwritten mathematical expression or text in the image into clean, valid LaTeX. "
+            "Preserve multi-line structures (e.g. \\begin{cases}...\\end{cases}, \\begin{aligned}...\\end{aligned}) when present. "
+            "Output ONLY the LaTeX expression with zero commentary, zero explanations, and zero Markdown prose."
+            if is_latex_ocr
+            else None
+        )
         self.hybrid_worker = HybridAiWorker(
             self.local_ai_manager,
             eff_prompt,
-            history=self.chat_history[-10:],
+            history=worker_history,
             png_bytes=png_bytes,
             cloud_api_key=",".join(pool) if pool else self.api_key,
             cloud_model=eff_cloud_model,
             structured_json=structured_json,
             include_board_tools=False,
+            system_prompt=latex_ocr_system_prompt,
+            use_cache=worker_use_cache,
         )
         self.hybrid_worker.token_delta.connect(self._on_hybrid_token)
         self.hybrid_worker.finished_result.connect(self._on_hybrid_finished)

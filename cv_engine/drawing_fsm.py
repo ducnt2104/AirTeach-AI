@@ -47,7 +47,7 @@ PINCH_EXIT_THRESHOLD = 0.40
 PINCH_ENTER_MIN_FRAMES = 3
 TAIL_TRIM_MS = 105.0
 TAIL_TRIM_MAX_POINTS = 4
-DRAWING_GRACE_PERIOD_MS = 150.0
+DRAWING_GRACE_PERIOD_MS = 180.0
 MAX_JUMP_DISTANCE_PX = 260.0
 INTERP_STEP_PX = 10.0
 CANCEL_HOLD_MS = 150.0
@@ -243,6 +243,8 @@ class ZeroStrayStrokeDrawingFsm:
         self._eraser_suppress_until_ms: float = -1e9
         self._fist_scrub_prev_xy: Optional[Tuple[float, float]] = None
         self._fist_scrub_frames: int = 0
+        self._index_release_streak: int = 0
+        self._index_release_since_ms: Optional[float] = None
 
     def reset(self) -> None:
         self.hud_mode = DrawingHudMode.HOVER
@@ -261,6 +263,8 @@ class ZeroStrayStrokeDrawingFsm:
         self._eraser_suppress_until_ms = -1e9
         self._fist_scrub_prev_xy = None
         self._fist_scrub_frames = 0
+        self._index_release_streak = 0
+        self._index_release_since_ms = None
 
     def _append_with_interpolation(self, x: float, y: float, t_ms: float) -> Tuple[bool, bool]:
         """
@@ -319,6 +323,8 @@ class ZeroStrayStrokeDrawingFsm:
             if was_drawing:
                 committed = self.buffer.trim_and_extract(self.tail_trim_ms)
                 self._draw_trigger_source = ""
+                self._index_release_streak = 0
+                self._index_release_since_ms = None
                 self.hud_mode = DrawingHudMode.PAN_ERASE
                 if len(committed) >= 2:
                     self._last_commit_ms = t_ms
@@ -510,13 +516,25 @@ class ZeroStrayStrokeDrawingFsm:
             else:
                 if self._draw_trigger_source == "INDEX":
                     is_pinch_keep = pinch_ratio is not None and pinch_ratio < self.pinch_enter
-                    should_release = (
-                        pose_tag not in ("INDEX", "PINCH")
-                        and not is_pinch_keep
-                        and not self._cancel_candidate
-                    )
                     if is_pinch_keep:
                         self._draw_trigger_source = "PINCH"
+                        self._index_release_streak = 0
+                        self._index_release_since_ms = None
+                        should_release = False
+                    elif pose_tag in ("INDEX", "PINCH") or self._cancel_candidate:
+                        self._index_release_streak = 0
+                        self._index_release_since_ms = None
+                        should_release = False
+                    elif pose_tag in ("TWO_FINGERS", "THUMBS_UP"):
+                        self._index_release_streak = 0
+                        self._index_release_since_ms = None
+                        should_release = True
+                    else:
+                        self._index_release_streak += 1
+                        if self._index_release_since_ms is None:
+                            self._index_release_since_ms = t_ms
+                        rel_elapsed = t_ms - self._index_release_since_ms
+                        should_release = (self._index_release_streak >= 3) or (rel_elapsed >= 85.0)
                 else:
                     should_release = (
                         pinch_ratio is not None
@@ -530,6 +548,8 @@ class ZeroStrayStrokeDrawingFsm:
                 committed = self.buffer.trim_and_extract(self.tail_trim_ms)
                 self._pinch_hold_count = 0
                 self._draw_trigger_source = ""
+                self._index_release_streak = 0
+                self._index_release_since_ms = None
                 self.hud_mode = DrawingHudMode.HOVER
                 if len(committed) >= 2:
                     self._last_commit_ms = t_ms
@@ -566,6 +586,8 @@ class ZeroStrayStrokeDrawingFsm:
                     committed = self.buffer.trim_and_extract(self.tail_trim_ms)
                     self._pinch_hold_count = 0
                     self._draw_trigger_source = ""
+                    self._index_release_streak = 0
+                    self._index_release_since_ms = None
                     self.hud_mode = DrawingHudMode.HOVER
                     if len(committed) >= 2:
                         self._last_commit_ms = t_ms
@@ -612,6 +634,8 @@ class ZeroStrayStrokeDrawingFsm:
             if self._pinch_hold_count >= self.pinch_enter_frames:
                 self._pinch_hold_count = 0
                 self._draw_trigger_source = "PINCH" if pinch_draw_intent else "INDEX"
+                self._index_release_streak = 0
+                self._index_release_since_ms = None
                 self._in_grace_dropout = False
                 self._last_drawing_seen_ms = t_ms
                 self.hud_mode = DrawingHudMode.DRAWING

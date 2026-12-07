@@ -190,11 +190,22 @@ impl EmaFilter2D {
     }
 }
 
+/// Recommended normalized-space 1€ defaults (<25ms phase lag at 0.8 norm/s).
+pub const DEFAULT_ONE_EURO_MIN_CUTOFF: f32 = 2.4;
+pub const DEFAULT_ONE_EURO_BETA_NORM: f32 = 6.5;
+pub const DEFAULT_ONE_EURO_D_CUTOFF: f32 = 1.0;
+
 /// 2D 1€ Filter for fingertip coordinates `(x, y)`.
 #[derive(Debug, Clone, Copy)]
 pub struct OneEuroFilter2D {
     fx: OneEuroFilter,
     fy: OneEuroFilter,
+}
+
+impl Default for OneEuroFilter2D {
+    fn default() -> Self {
+        Self::responsive_norm()
+    }
 }
 
 impl OneEuroFilter2D {
@@ -203,6 +214,18 @@ impl OneEuroFilter2D {
             fx: OneEuroFilter::new(min_cutoff, beta, d_cutoff),
             fy: OneEuroFilter::new(min_cutoff, beta, d_cutoff),
         }
+    }
+
+    pub const fn responsive_norm() -> Self {
+        Self::new(
+            DEFAULT_ONE_EURO_MIN_CUTOFF,
+            DEFAULT_ONE_EURO_BETA_NORM,
+            DEFAULT_ONE_EURO_D_CUTOFF,
+        )
+    }
+
+    pub const fn responsive_px() -> Self {
+        Self::new(DEFAULT_ONE_EURO_MIN_CUTOFF, 0.012, DEFAULT_ONE_EURO_D_CUTOFF)
     }
 
     pub fn set_params(&mut self, min_cutoff: f32, beta: f32, d_cutoff: f32) {
@@ -370,6 +393,299 @@ pub fn generate_cubic_bezier_spline_into(
             let t = step as f32 / steps as f32;
             out_vertices.push(evaluate_cubic_bezier(p_curr, b1, b2, p_next, t));
         }
+    }
+}
+
+/// Evaluate Barry-Goldman centripetal Catmull-Rom spline (`alpha = 0.5` default) into `out_vertices`
+/// without allocation, avoiding loops/bulges on unevenly spaced vertices.
+pub fn catmull_rom_spline_into(
+    control_points: &[Point2D],
+    subdivisions_per_segment: usize,
+    alpha: f32,
+    out_vertices: &mut Vec<Point2D>,
+) {
+    out_vertices.clear();
+    if control_points.is_empty() {
+        return;
+    }
+    let alpha_c = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let mut clean: Vec<Point2D> = Vec::with_capacity(control_points.len());
+    for &p in control_points {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            continue;
+        }
+        if let Some(&last) = clean.last() {
+            if last.dist_sq(p) < 1e-8 {
+                continue;
+            }
+        }
+        clean.push(p);
+    }
+    let n = clean.len();
+    if n == 0 {
+        return;
+    }
+    if n < 3 {
+        out_vertices.extend_from_slice(&clean);
+        return;
+    }
+
+    #[inline]
+    fn lerp_t(a: Point2D, b: Point2D, ta: f32, tb: f32, tc: f32) -> Point2D {
+        let denom = tb - ta;
+        if denom.abs() < 1e-12 {
+            return a;
+        }
+        let w1 = (tb - tc) / denom;
+        let w2 = (tc - ta) / denom;
+        Point2D::new(w1 * a.x + w2 * b.x, w1 * a.y + w2 * b.y)
+    }
+
+    let steps = subdivisions_per_segment.max(3);
+    out_vertices.reserve((n - 1) * steps + 1);
+    out_vertices.push(clean[0]);
+
+    for i in 0..(n - 1) {
+        let p1 = clean[i];
+        let p2 = clean[i + 1];
+        let p0 = if i > 0 {
+            clean[i - 1]
+        } else {
+            Point2D::new(2.0 * p1.x - p2.x, 2.0 * p1.y - p2.y)
+        };
+        let p3 = if i + 2 < n {
+            clean[i + 2]
+        } else {
+            Point2D::new(2.0 * p2.x - p1.x, 2.0 * p2.y - p1.y)
+        };
+
+        let dt01 = p0.dist(p1).max(1e-4).powf(alpha_c);
+        let dt12 = p1.dist(p2).max(1e-4).powf(alpha_c);
+        let dt23 = p2.dist(p3).max(1e-4).powf(alpha_c);
+
+        let t0 = 0.0_f32;
+        let t1 = t0 + dt01;
+        let t2 = t1 + dt12;
+        let t3 = t2 + dt23;
+
+        for s in 1..=steps {
+            let t = t1 + (s as f32 / steps as f32) * (t2 - t1);
+            let a1 = lerp_t(p0, p1, t0, t1, t);
+            let a2 = lerp_t(p1, p2, t1, t2, t);
+            let a3 = lerp_t(p2, p3, t2, t3, t);
+            let b1 = lerp_t(a1, a2, t0, t2, t);
+            let b2 = lerp_t(a2, a3, t1, t3, t);
+            out_vertices.push(lerp_t(b1, b2, t1, t2, t));
+        }
+    }
+}
+
+/// Convenience allocating wrapper for centripetal Catmull-Rom (`alpha = 0.5` default).
+pub fn catmull_rom_spline(points: &[Point2D], subdivisions: usize, alpha: f32) -> Vec<Point2D> {
+    let mut out = Vec::new();
+    catmull_rom_spline_into(points, subdivisions, alpha, &mut out);
+    out
+}
+
+/// Corner-preserving handwriting normalization pipeline:
+/// 1. Deduplicate points closer than `0.75 px`.
+/// 2. Detect sharp corners where exterior turn angle >= `corner_angle_deg` (`38.0 deg`).
+/// 3. Apply 3-tap `[0.25, 0.5, 0.25]` denoising ONLY to non-corner interior points
+///    (endpoints and sharp corners stay pinned at `0 px` shift).
+/// 4. Split at sharp corners into sub-segments, arc-length resample at uniform spacing,
+///    and apply Centripetal Catmull-Rom (`alpha = 0.5`, `subdivisions = 3`) per segment
+///    without tangent bleeding across corners, then re-join cleanly.
+pub fn normalize_handwriting_stroke(
+    points: &[Point2D],
+    corner_angle_deg: f32,
+    resample_step_px: f32,
+) -> Vec<Point2D> {
+    let finite: Vec<Point2D> = points
+        .iter()
+        .copied()
+        .filter(|p| p.x.is_finite() && p.y.is_finite())
+        .collect();
+    let clean = deduplicate_points(&finite, 0.75);
+    let n = clean.len();
+    if n <= 2 {
+        return clean;
+    }
+
+    let angle_thresh = if corner_angle_deg.is_finite() {
+        corner_angle_deg.clamp(10.0, 170.0)
+    } else {
+        38.0
+    };
+    let mut local_turns = vec![0.0_f32; n];
+    let mut cand_2step_ok = vec![false; n];
+    let mut is_corner = vec![false; n];
+
+    #[inline]
+    fn turn_deg(v1: Point2D, v2: Point2D) -> f32 {
+        let n1 = (v1.x * v1.x + v1.y * v1.y).sqrt();
+        let n2 = (v2.x * v2.x + v2.y * v2.y).sqrt();
+        if n1 < 1e-6 || n2 < 1e-6 {
+            return 0.0;
+        }
+        let dot = ((v1.x * v2.x + v1.y * v2.y) / (n1 * n2)).clamp(-1.0, 1.0);
+        dot.acos().to_degrees()
+    }
+
+    for i in 1..(n - 1) {
+        let v_in = Point2D::new(clean[i].x - clean[i - 1].x, clean[i].y - clean[i - 1].y);
+        let v_out = Point2D::new(clean[i + 1].x - clean[i].x, clean[i + 1].y - clean[i].y);
+        let t_loc = turn_deg(v_in, v_out);
+        local_turns[i] = t_loc;
+        if t_loc < angle_thresh {
+            continue;
+        }
+        let b2 = i.saturating_sub(2);
+        let f2 = (i + 2).min(n - 1);
+        let v_in_2 = Point2D::new(clean[i].x - clean[b2].x, clean[i].y - clean[b2].y);
+        let v_out_2 = Point2D::new(clean[f2].x - clean[i].x, clean[f2].y - clean[i].y);
+        let t_2step = turn_deg(v_in_2, v_out_2);
+        cand_2step_ok[i] = t_2step >= 0.72 * angle_thresh;
+    }
+
+    for i in 1..(n - 1) {
+        if local_turns[i] < angle_thresh {
+            continue;
+        }
+
+        let prev_corner = (1..i)
+            .rev()
+            .find(|&k| cand_2step_ok[k] && (i - k) <= 3);
+        let next_corner = ((i + 1)..(n - 1))
+            .find(|&k| cand_2step_ok[k] && (k - i) <= 3);
+
+        let b2 = prev_corner
+            .map(|k| k.max(i.saturating_sub(2)))
+            .unwrap_or_else(|| i.saturating_sub(2));
+        let f2 = next_corner
+            .map(|k| k.min((i + 2).min(n - 1)))
+            .unwrap_or_else(|| (i + 2).min(n - 1));
+        let v_in_2 = Point2D::new(clean[i].x - clean[b2].x, clean[i].y - clean[b2].y);
+        let v_out_2 = Point2D::new(clean[f2].x - clean[i].x, clean[f2].y - clean[i].y);
+        let t_2step = turn_deg(v_in_2, v_out_2);
+
+        let is_true_corner = if i >= 3 && i + 3 < n {
+            let li = prev_corner.unwrap_or(i - 3);
+            let leg_in_end = if li < i - 1 { i - 1 } else { i };
+            let ro = next_corner.unwrap_or(i + 3);
+            let leg_out_start = if ro > i + 1 { i + 1 } else { i };
+            let v_leg_in = Point2D::new(
+                clean[leg_in_end].x - clean[li].x,
+                clean[leg_in_end].y - clean[li].y,
+            );
+            let v_leg_out = Point2D::new(
+                clean[ro].x - clean[leg_out_start].x,
+                clean[ro].y - clean[leg_out_start].y,
+            );
+            let t_leg = turn_deg(v_leg_in, v_leg_out);
+            t_2step >= 0.72 * angle_thresh && t_leg >= 0.65 * angle_thresh
+        } else if i == 1 || i == n - 2 {
+            true
+        } else {
+            t_2step >= 0.72 * angle_thresh
+        };
+
+        if is_true_corner {
+            is_corner[i] = true;
+        }
+    }
+
+    for i in 1..(n - 2) {
+        if is_corner[i] && is_corner[i + 1] && clean[i].dist(clean[i + 1]) <= 6.0 {
+            if local_turns[i] >= local_turns[i + 1] {
+                is_corner[i + 1] = false;
+            } else {
+                is_corner[i] = false;
+            }
+        }
+    }
+
+    let mut denoised = clean.clone();
+    for i in 1..(n - 1) {
+        if is_corner[i] {
+            continue;
+        }
+        denoised[i] = Point2D::new(
+            0.25 * clean[i - 1].x + 0.5 * clean[i].x + 0.25 * clean[i + 1].x,
+            0.25 * clean[i - 1].y + 0.5 * clean[i].y + 0.25 * clean[i + 1].y,
+        );
+    }
+
+    let mut split_indices = Vec::with_capacity(n);
+    split_indices.push(0);
+    for (i, &flag) in is_corner.iter().enumerate().take(n - 1).skip(1) {
+        if flag {
+            split_indices.push(i);
+        }
+    }
+    split_indices.push(n - 1);
+
+    let step = if resample_step_px.is_finite() {
+        resample_step_px.clamp(2.0, 6.0)
+    } else {
+        3.0
+    };
+    let mut out = Vec::with_capacity(n * 3);
+    let mut resampled_seg = Vec::new();
+    let mut spline_seg = Vec::new();
+
+    for w in split_indices.windows(2) {
+        let s_idx = w[0];
+        let e_idx = w[1];
+        if e_idx <= s_idx {
+            continue;
+        }
+        let seg = &denoised[s_idx..=e_idx];
+        let p_start = seg[0];
+        let p_end = seg[seg.len() - 1];
+        let seg_len = polyline_length(seg);
+
+        if seg_len >= step * 1.5 && seg.len() >= 3 {
+            let target_n = ((seg_len / step).round() as usize + 1).clamp(3, 512);
+            resample_arc_length_into(seg, target_n, &mut resampled_seg);
+            if let Some(first) = resampled_seg.first_mut() {
+                *first = p_start;
+            }
+            if let Some(last) = resampled_seg.last_mut() {
+                *last = p_end;
+            }
+        } else {
+            resampled_seg.clear();
+            resampled_seg.extend_from_slice(seg);
+        }
+
+        if resampled_seg.len() >= 3 {
+            catmull_rom_spline_into(&resampled_seg, 3, 0.5, &mut spline_seg);
+            if let Some(first) = spline_seg.first_mut() {
+                *first = p_start;
+            }
+            if let Some(last) = spline_seg.last_mut() {
+                *last = p_end;
+            }
+        } else {
+            spline_seg.clear();
+            spline_seg.extend_from_slice(&resampled_seg);
+        }
+
+        if out.is_empty() {
+            out.extend_from_slice(&spline_seg);
+        } else if spline_seg.len() > 1 {
+            out.extend_from_slice(&spline_seg[1..]);
+        }
+    }
+
+    if out.is_empty() {
+        denoised
+    } else {
+        out
     }
 }
 
@@ -621,8 +937,25 @@ impl StrokeEngine {
 
     #[inline]
     pub fn filter_point(&mut self, raw: Point2D, t_sec: f64) -> Point2D {
-        let ema_pt = self.ema.filter(raw);
-        self.filter.filter(ema_pt, t_sec)
+        // Bypass stacked EmaFilter2D(0.25) during active drawing to eliminate phase lag;
+        // smooth directly through the configured OneEuroFilter2D.
+        self.filter.filter(raw, t_sec)
+    }
+
+    /// Filter an already landmark-smoothed coordinate (`SingleHandLandmarkSmoother` upstream)
+    /// with a pass-through cutoff floor (`>= 36.0 Hz`) so cascaded phase lag never exceeds `< 5 ms`
+    /// even if `one_euro_beta` is tuned low for raw pixel coordinates.
+    #[inline]
+    pub fn filter_pre_smoothed_point(&mut self, pre_smoothed: Point2D, t_sec: f64) -> Point2D {
+        let saved_min = self.filter.fx.min_cutoff;
+        if saved_min < 36.0 {
+            self.filter.fx.min_cutoff = 36.0;
+            self.filter.fy.min_cutoff = 36.0;
+        }
+        let out = self.filter.filter(pre_smoothed, t_sec);
+        self.filter.fx.min_cutoff = saved_min;
+        self.filter.fy.min_cutoff = saved_min;
+        out
     }
 
     /// Finalize stroke cleanly and emit display polyline + confidence score `[0.0, 1.0]`.
@@ -745,11 +1078,13 @@ impl StrokeEngine {
             }
         }
 
-        generate_cubic_bezier_spline_into(
-            &self.rdp_out_buf,
-            self.bezier_subdivisions,
-            out_display_points,
-        );
+        let normalized = normalize_handwriting_stroke(raw_points, 38.0, 3.0);
+        out_display_points.clear();
+        if !normalized.is_empty() {
+            out_display_points.extend_from_slice(&normalized);
+        } else {
+            catmull_rom_spline_into(&self.rdp_out_buf, self.bezier_subdivisions.max(3), 0.5, out_display_points);
+        }
         SnappedShape::Freehand
     }
 
@@ -1957,5 +2292,157 @@ mod tests {
         assert!(bridged.len() >= 10);
         assert!((bridged.last().unwrap().x - p1.x).abs() < 1e-3);
         assert!((bridged.last().unwrap().y - p1.y).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_filter_point_zero_overshoot_and_low_phase_lag() {
+        // Normalized-space responsive OneEuroFilter2D (min_cutoff=2.4, beta=6.5)
+        let mut engine = StrokeEngine::new(
+            DEFAULT_ONE_EURO_MIN_CUTOFF,
+            DEFAULT_ONE_EURO_BETA_NORM,
+            DEFAULT_ONE_EURO_D_CUTOFF,
+            1.8,
+        );
+        let dt = 1.0 / 60.0;
+        let speed = 0.8_f32; // norm/s
+        let mut last_x = 0.0_f32;
+        for step in 0..45 {
+            let t = step as f64 * dt;
+            let raw_x = (0.1 + speed * t as f32).min(0.6);
+            let out = engine.filter_point(Point2D::new(raw_x, 0.5), t);
+            // Zero forward overshoot past latest observed coordinate
+            assert!(
+                out.x <= raw_x + 1e-5,
+                "Filter overshot raw_x={raw_x} with out.x={}",
+                out.x
+            );
+            last_x = out.x;
+        }
+        // Hold at target 0.6 -> settles cleanly without overshooting 0.6
+        for step in 45..60 {
+            let t = step as f64 * dt;
+            let out = engine.filter_point(Point2D::new(0.6, 0.5), t);
+            assert!(out.x <= 0.6 + 1e-5 && out.x >= last_x - 1e-5);
+            last_x = out.x;
+        }
+        // At steady 0.8 norm/s sweep, effective lag = (raw_x - out.x) / speed < 25 ms
+        let mut ramp_engine = StrokeEngine::new(
+            DEFAULT_ONE_EURO_MIN_CUTOFF,
+            DEFAULT_ONE_EURO_BETA_NORM,
+            DEFAULT_ONE_EURO_D_CUTOFF,
+            1.8,
+        );
+        let mut lag_ms = 0.0_f32;
+        for step in 0..60 {
+            let t = step as f64 * dt;
+            let raw_x = speed * t as f32;
+            let out = ramp_engine.filter_point(Point2D::new(raw_x, 0.5), t);
+            if step == 59 {
+                lag_ms = ((raw_x - out.x).max(0.0) / speed) * 1000.0;
+            }
+        }
+        assert!(lag_ms < 25.0, "Phase lag {lag_ms} ms exceeded 25 ms budget");
+    }
+
+    #[test]
+    fn test_centripetal_catmull_rom_and_corner_preserving_normalization() {
+        // Unevenly spaced vertices must NOT loop/bulge under centripetal Catmull-Rom (alpha=0.5)
+        let uneven = vec![
+            Point2D::new(0.0, 0.0),
+            Point2D::new(50.0, 0.0),
+            Point2D::new(52.0, 0.5),
+            Point2D::new(120.0, 0.0),
+        ];
+        let spline = catmull_rom_spline(&uneven, 6, 0.5);
+        for p in &spline {
+            assert!(p.y.abs() < 6.0, "Centripetal spline bulged/looped: {p:?}");
+        }
+
+        // Sharp 90-degree 'L' corner with micro-jitter on legs must preserve corner within <= 2 px
+        let mut noisy_l = Vec::new();
+        for i in 0..=15 {
+            let jitter = if i > 0 && i < 15 && i % 2 == 0 { 1.4 } else { -1.4 };
+            let j = if i == 0 || i == 15 { 0.0 } else { jitter };
+            noisy_l.push(Point2D::new(100.0 + j, 100.0 + i as f32 * 8.0));
+        }
+        let corner = Point2D::new(100.0, 220.0);
+        *noisy_l.last_mut().unwrap() = corner;
+        for i in 1..=15 {
+            let jitter = if i < 15 && i % 2 == 0 { 1.4 } else { -1.4 };
+            let j = if i == 15 { 0.0 } else { jitter };
+            noisy_l.push(Point2D::new(100.0 + i as f32 * 8.0, 220.0 + j));
+        }
+
+        let norm = normalize_handwriting_stroke(&noisy_l, 38.0, 3.0);
+        let min_dist_to_corner = norm.iter().map(|p| p.dist(corner)).fold(f32::INFINITY, f32::min);
+        assert!(
+            min_dist_to_corner <= 2.0,
+            "Sharp L-corner shifted by {min_dist_to_corner} px (> 2.0 px)"
+        );
+
+        // Tight 'w' with short 3-step zigzag legs must preserve all 3 sharp corners within <= 2.0 px
+        let tight_w = vec![
+            Point2D::new(0.0, 0.0),
+            Point2D::new(4.0, 10.0),
+            Point2D::new(8.0, 20.0),
+            Point2D::new(12.0, 30.0), // corner 1
+            Point2D::new(16.0, 20.0),
+            Point2D::new(20.0, 10.0),
+            Point2D::new(24.0, 0.0),  // corner 2
+            Point2D::new(28.0, 10.0),
+            Point2D::new(32.0, 20.0),
+            Point2D::new(36.0, 30.0), // corner 3
+            Point2D::new(40.0, 20.0),
+            Point2D::new(44.0, 10.0),
+            Point2D::new(48.0, 0.0),
+        ];
+        let norm_w = normalize_handwriting_stroke(&tight_w, 38.0, 3.0);
+        for &c in &[tight_w[3], tight_w[6], tight_w[9]] {
+            let d = norm_w.iter().map(|p| p.dist(c)).fold(f32::INFINITY, f32::min);
+            assert!(d <= 2.0, "tight_w corner {c:?} shifted by {d} px (> 2.0 px)");
+        }
+    }
+
+    #[test]
+    fn test_cascaded_landmark_smoother_and_stroke_engine_lag_under_25ms() {
+        let mut norm_smoother = OneEuroFilter2D::new(
+            DEFAULT_ONE_EURO_MIN_CUTOFF,
+            DEFAULT_ONE_EURO_BETA_NORM,
+            DEFAULT_ONE_EURO_D_CUTOFF,
+        );
+        let mut engine_norm_beta = StrokeEngine::new(
+            DEFAULT_ONE_EURO_MIN_CUTOFF,
+            DEFAULT_ONE_EURO_BETA_NORM,
+            DEFAULT_ONE_EURO_D_CUTOFF,
+            1.8,
+        );
+        let mut engine_low_beta = StrokeEngine::new(1.35, 0.012, 1.0, 1.8);
+        let dt = 1.0 / 60.0;
+        let speed_norm = 0.8_f32;
+        let board_w = 1000.0_f32;
+        let mut lag_norm_beta_ms = 0.0_f32;
+        let mut lag_low_beta_ms = 0.0_f32;
+        for step in 0..60 {
+            let t = step as f64 * dt;
+            let raw_norm_x = speed_norm * t as f32;
+            let smoothed_norm = norm_smoother.filter(Point2D::new(raw_norm_x, 0.5), t);
+            let px_pt = Point2D::new(smoothed_norm.x * board_w, smoothed_norm.y * board_w);
+            let out_norm_beta = engine_norm_beta.filter_point(px_pt, t);
+            let out_low_beta = engine_low_beta.filter_pre_smoothed_point(px_pt, t);
+            if step == 59 {
+                let raw_px = raw_norm_x * board_w;
+                let speed_px = speed_norm * board_w;
+                lag_norm_beta_ms = ((raw_px - out_norm_beta.x).max(0.0) / speed_px) * 1000.0;
+                lag_low_beta_ms = ((raw_px - out_low_beta.x).max(0.0) / speed_px) * 1000.0;
+            }
+        }
+        assert!(
+            lag_norm_beta_ms < 25.0,
+            "Cascaded norm-beta lag {lag_norm_beta_ms} ms exceeded 25 ms"
+        );
+        assert!(
+            lag_low_beta_ms < 25.0,
+            "Cascaded pre-smoothed lag {lag_low_beta_ms} ms exceeded 25 ms"
+        );
     }
 }

@@ -521,7 +521,7 @@ pub fn render_settings_view(app: &mut AirTeachApp, ctx: &egui::Context) {
                             ui.label("1-Euro Speed Beta:");
                             if ui
                                 .add(
-                                    egui::Slider::new(&mut app.config.one_euro_beta, 0.001..=0.08)
+                                    egui::Slider::new(&mut app.config.one_euro_beta, 0.001..=20.0)
                                         .step_by(0.001),
                                 )
                                 .changed()

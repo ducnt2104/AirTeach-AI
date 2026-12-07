@@ -682,6 +682,7 @@ def _render_pptx_pure_python_to_pdf(
                 page.insert_image(page.rect, stream=buf.getvalue())
                 slide_texts.append(normalize_vietnamese_text("\n".join(s_acc)).strip())
 
+        pdf_out.parent.mkdir(parents=True, exist_ok=True)
         out_pdf.save(str(pdf_out), deflate=True)
     finally:
         out_pdf.close()
@@ -729,6 +730,7 @@ def _render_legacy_ppt_fallback_to_pdf(src_path: Path, pdf_out: Path) -> Tuple[b
             p = out_pdf.new_page(width=1920.0, height=1080.0)
             p.insert_image(p.rect, stream=buf.getvalue())
             slide_texts.append("\n".join(grp))
+        pdf_out.parent.mkdir(parents=True, exist_ok=True)
         out_pdf.save(str(pdf_out), deflate=True)
     finally:
         out_pdf.close()
@@ -1062,6 +1064,7 @@ def _render_docx_pure_python_to_pdf(src_path: Path, pdf_out: Path) -> Tuple[bool
             + "</body></html>"
         )
         pdf_bytes = _render_story_html_to_pdf_bytes(full_html, assets_dir=assets_dir)
+        pdf_out.parent.mkdir(parents=True, exist_ok=True)
         pdf_out.write_bytes(pdf_bytes)
 
     page_texts: List[str] = []
@@ -1094,6 +1097,7 @@ def _render_legacy_doc_fallback_to_pdf(src_path: Path, pdf_out: Path) -> Tuple[b
         "<html><body style=\"font-family: 'Segoe UI', Arial, sans-serif; font-size: 12pt; color: #0F172A;\">"
         f"<h2>{html_lib.escape(normalize_vietnamese_text(src_path.name))}</h2>{body_html}</body></html>"
     )
+    pdf_out.parent.mkdir(parents=True, exist_ok=True)
     pdf_out.write_bytes(_render_story_html_to_pdf_bytes(full_html))
     page_texts: List[str] = []
     _ensure_fitz()

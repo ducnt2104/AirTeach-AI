@@ -69,6 +69,9 @@ impl RustOneEuroFilter1D {
     }
 
     fn filter(&mut self, x: f64, t_sec: f64) -> f64 {
+        if !x.is_finite() || !t_sec.is_finite() {
+            return self.x_prev.unwrap_or(0.0);
+        }
         let (Some(xp), Some(tp)) = (self.x_prev, self.t_prev) else {
             self.x_prev = Some(x);
             self.t_prev = Some(t_sec);
@@ -157,24 +160,29 @@ pub struct RustKinematic60HzExtrapolator {
     max_stale_sec: f64,
     anchor_xy: Option<(f64, f64)>,
     anchor_t: f64,
+    has_anchor: bool,
     #[pyo3(get)]
     pub velocity: (f64, f64),
     last_output: Option<(f64, f64)>,
+    settle_start: Option<(f64, f64)>,
 }
 
 #[pymethods]
 impl RustKinematic60HzExtrapolator {
     #[new]
-    #[pyo3(signature = (min_cutoff = 0.8, beta = 0.04, d_cutoff = 1.0, max_stale_sec = 0.16))]
+    #[pyo3(signature = (min_cutoff = 8.0, beta = 6.5, d_cutoff = 1.0, max_stale_sec = 0.16))]
     fn new(min_cutoff: f64, beta: f64, d_cutoff: f64, max_stale_sec: f64) -> Self {
+        let eff_cutoff = min_cutoff.max(8.0);
         Self {
-            fx: RustOneEuroFilter1D::new(min_cutoff, beta, d_cutoff),
-            fy: RustOneEuroFilter1D::new(min_cutoff, beta, d_cutoff),
+            fx: RustOneEuroFilter1D::new(eff_cutoff, beta, d_cutoff),
+            fy: RustOneEuroFilter1D::new(eff_cutoff, beta, d_cutoff),
             max_stale_sec: max_stale_sec.max(0.05),
             anchor_xy: None,
             anchor_t: 0.0,
+            has_anchor: false,
             velocity: (0.0, 0.0),
             last_output: None,
+            settle_start: None,
         }
     }
 
@@ -183,8 +191,10 @@ impl RustKinematic60HzExtrapolator {
         self.fy.reset();
         self.anchor_xy = None;
         self.anchor_t = 0.0;
+        self.has_anchor = false;
         self.velocity = (0.0, 0.0);
         self.last_output = None;
+        self.settle_start = None;
     }
 
     #[pyo3(signature = (cursor_norm = None, t_sec = 0.0))]
@@ -197,12 +207,18 @@ impl RustKinematic60HzExtrapolator {
             self.reset();
             return None;
         };
+        if !pt.0.is_finite() || !pt.1.is_finite() || !t_sec.is_finite() {
+            return self.last_output;
+        }
         let cx = pt.0.clamp(0.0, 1.0);
         let cy = pt.1.clamp(0.0, 1.0);
+
+        let mut stale_reset = true;
         if let Some(anc) = self.anchor_xy {
-            if self.anchor_t > 0.0 {
+            if self.has_anchor {
                 let dt = (t_sec - self.anchor_t).max(1e-3);
-                if dt <= 0.25 {
+                if dt <= self.max_stale_sec.max(0.25) {
+                    stale_reset = false;
                     let inst_vx = ((cx - anc.0) / dt).clamp(-3.5, 3.5);
                     let inst_vy = ((cy - anc.1) / dt).clamp(-3.5, 3.5);
                     self.velocity = (
@@ -211,37 +227,61 @@ impl RustKinematic60HzExtrapolator {
                     );
                 } else {
                     self.velocity = (0.0, 0.0);
-                    self.fx.reset();
-                    self.fy.reset();
                 }
             }
         } else {
             self.velocity = (0.0, 0.0);
         }
+
+        // Advance settle state cleanly to `t_sec` if `sample_60hz` was not called since last ingest,
+        // otherwise start fresh at `(cx, cy)` when stale/uninitialized so we never snap backward or lag across gaps.
+        let latched = if !stale_reset {
+            if let (Some(anc), Some(s0)) = (self.anchor_xy, self.settle_start) {
+                let dt_prev = (t_sec - self.anchor_t).max(0.0);
+                if dt_prev <= self.max_stale_sec {
+                    let decay = (-55.0 * dt_prev).exp();
+                    let cur = (
+                        (anc.0 + (s0.0 - anc.0) * decay).clamp(0.0, 1.0),
+                        (anc.1 + (s0.1 - anc.1) * decay).clamp(0.0, 1.0),
+                    );
+                    Some(cur)
+                } else {
+                    self.last_output.or(Some((cx, cy)))
+                }
+            } else {
+                self.last_output.or(Some((cx, cy)))
+            }
+        } else {
+            Some((cx, cy))
+        };
+
+        self.settle_start = latched;
         self.anchor_xy = Some((cx, cy));
         self.anchor_t = t_sec;
-        let ox = self.fx.filter(cx, t_sec).clamp(0.0, 1.0);
-        let oy = self.fy.filter(cy, t_sec).clamp(0.0, 1.0);
-        self.last_output = Some((ox, oy));
+        self.has_anchor = true;
+        self.last_output = latched;
         self.last_output
     }
 
     fn sample_60hz(&mut self, t_sec: f64) -> (Option<(f64, f64)>, bool) {
+        if !t_sec.is_finite() || !self.has_anchor {
+            return (None, false);
+        }
         let Some(anc) = self.anchor_xy else {
             return (None, false);
         };
-        let elapsed = t_sec - self.anchor_t;
+        let elapsed = (t_sec - self.anchor_t).max(0.0);
         if elapsed > self.max_stale_sec {
             return (None, false);
         }
-        let dt = elapsed.clamp(0.0, 0.045);
-        let decay = (-10.0 * dt).exp();
-        let px = (anc.0 + self.velocity.0 * dt * decay).clamp(0.0, 1.0);
-        let py = (anc.1 + self.velocity.1 * dt * decay).clamp(0.0, 1.0);
-        let ox = self.fx.filter(px, t_sec).clamp(0.0, 1.0);
-        let oy = self.fy.filter(py, t_sec).clamp(0.0, 1.0);
-        self.last_output = Some((ox, oy));
-        (self.last_output, dt > 0.004)
+        // Causal zero-overshoot critically damped settle along `settle_start -> curr_anc`:
+        // pos = curr_anc + (settle_start - curr_anc) * exp(-k * elapsed), k = 55.0 s^-1 (>= 45.0).
+        let start = self.settle_start.unwrap_or(anc);
+        let decay = (-55.0 * elapsed).exp();
+        let px = (anc.0 + (start.0 - anc.0) * decay).clamp(0.0, 1.0);
+        let py = (anc.1 + (start.1 - anc.1) * decay).clamp(0.0, 1.0);
+        self.last_output = Some((px, py));
+        (self.last_output, true)
     }
 }
 
@@ -305,6 +345,15 @@ impl RustSwipeDetector {
         now: f64,
         pose_tag: &str,
     ) -> (Option<&'static str>, Option<&'static str>, f64) {
+        let pose_up = pose_tag.to_ascii_uppercase();
+        if matches!(
+            pose_up.as_str(),
+            "INDEX" | "PINCH" | "FIST" | "THREE_FINGERS" | "QUESTION_HOLD"
+        ) {
+            self.trail.clear();
+            return (None, None, 0.0);
+        }
+
         if self.trail.len() >= 24 {
             self.trail.pop_front();
         }
@@ -319,11 +368,11 @@ impl RustSwipeDetector {
 
         let cooldown_ok = (now - self.last_trigger_ts) >= self.swipe_cooldown_sec;
         let vert_ok = (now - self.last_vert_trigger_ts) >= self.vertical_cooldown_sec;
-        let pose_up = pose_tag.to_ascii_uppercase();
-        let allow_vert =
+        let allow_nav =
             pose_up == "OPEN_PALM" || pose_up == "TWO_FINGERS" || pose_up == "HOVER";
+        let allow_vert = allow_nav;
 
-        if self.trail.len() >= 3 {
+        if allow_nav && self.trail.len() >= 3 {
             for &(ox, oy, ot) in &self.trail {
                 let dt = now - ot;
                 if dt < 0.04 || dt > self.swipe_window_sec {
@@ -807,18 +856,27 @@ fn catmull_rom_spline_rs(
     subdivisions: usize,
     alpha: f64,
 ) -> Vec<(f64, f64)> {
-    let _ = alpha;
     if pts.is_empty() {
         return Vec::new();
     }
-    let mut clean = vec![pts[0]];
-    for p in pts.into_iter().skip(1) {
-        let last = clean.last().unwrap();
-        let dx = p.0 - last.0;
-        let dy = p.1 - last.1;
-        if dx * dx + dy * dy >= 1.0 {
-            clean.push(p);
+    let alpha_c = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let mut clean: Vec<(f64, f64)> = Vec::with_capacity(pts.len());
+    for p in pts {
+        if !p.0.is_finite() || !p.1.is_finite() {
+            continue;
         }
+        if let Some(last) = clean.last() {
+            let dx = p.0 - last.0;
+            let dy = p.1 - last.1;
+            if dx * dx + dy * dy < 1e-8 {
+                continue;
+            }
+        }
+        clean.push(p);
     }
     if clean.len() < 3 {
         return clean;
@@ -827,26 +885,51 @@ fn catmull_rom_spline_rs(
     let n = clean.len();
     let mut out = Vec::with_capacity((n - 1) * sub + 1);
     out.push(clean[0]);
+
+    #[inline]
+    fn lerp_t(a: (f64, f64), b: (f64, f64), ta: f64, tb: f64, tc: f64) -> (f64, f64) {
+        let denom = tb - ta;
+        if denom.abs() < 1e-12 {
+            return a;
+        }
+        let w1 = (tb - tc) / denom;
+        let w2 = (tc - ta) / denom;
+        (w1 * a.0 + w2 * b.0, w1 * a.1 + w2 * b.1)
+    }
+
     for i in 0..(n - 1) {
-        let p0 = if i > 0 { clean[i - 1] } else { clean[i] };
         let p1 = clean[i];
         let p2 = clean[i + 1];
-        let p3 = if i + 2 < n { clean[i + 2] } else { clean[n - 1] };
+        let p0 = if i > 0 {
+            clean[i - 1]
+        } else {
+            (2.0 * p1.0 - p2.0, 2.0 * p1.1 - p2.1)
+        };
+        let p3 = if i + 2 < n {
+            clean[i + 2]
+        } else {
+            (2.0 * p2.0 - p1.0, 2.0 * p2.1 - p1.1)
+        };
+
+        let dt01 = (p1.0 - p0.0).hypot(p1.1 - p0.1).max(1e-4).powf(alpha_c);
+        let dt12 = (p2.0 - p1.0).hypot(p2.1 - p1.1).max(1e-4).powf(alpha_c);
+        let dt23 = (p3.0 - p2.0).hypot(p3.1 - p2.1).max(1e-4).powf(alpha_c);
+
+        let t0 = 0.0_f64;
+        let t1 = t0 + dt01;
+        let t2 = t1 + dt12;
+        let t3 = t2 + dt23;
+
         for s in 1..=sub {
-            let t = (s as f64) / (sub as f64);
-            let t2 = t * t;
-            let t3 = t2 * t;
-            let x = 0.5
-                * ((2.0 * p1.0)
-                    + (-p0.0 + p2.0) * t
-                    + (2.0 * p0.0 - 5.0 * p1.0 + 4.0 * p2.0 - p3.0) * t2
-                    + (-p0.0 + 3.0 * p1.0 - 3.0 * p2.0 + p3.0) * t3);
-            let y = 0.5
-                * ((2.0 * p1.1)
-                    + (-p0.1 + p2.1) * t
-                    + (2.0 * p0.1 - 5.0 * p1.1 + 4.0 * p2.1 - p3.1) * t2
-                    + (-p0.1 + 3.0 * p1.1 - 3.0 * p2.1 + p3.1) * t3);
-            out.push((x, y));
+            let u = (s as f64) / (sub as f64);
+            let t = t1 + u * (t2 - t1);
+            let a1 = lerp_t(p0, p1, t0, t1, t);
+            let a2 = lerp_t(p1, p2, t1, t2, t);
+            let a3 = lerp_t(p2, p3, t2, t3, t);
+            let b1 = lerp_t(a1, a2, t0, t2, t);
+            let b2 = lerp_t(a2, a3, t1, t3, t);
+            let c = lerp_t(b1, b2, t1, t2, t);
+            out.push(c);
         }
     }
     out
@@ -1414,7 +1497,7 @@ fn compute_dual_hand_kinematics_rs(
 }
 
 #[pyfunction]
-#[pyo3(signature = (min_x, min_y, max_x, max_y, pred_dx = 0.0, pred_dy = 0.0, expand_factor = 2.2, padding_ratio = 0.45))]
+#[pyo3(signature = (min_x, min_y, max_x, max_y, pred_dx = 0.0, pred_dy = 0.0, expand_factor = 2.2, padding_ratio = 0.45, speed_norm_s = -1.0))]
 #[allow(clippy::too_many_arguments)]
 fn compute_roi_crop_box_rs(
     min_x: f64,
@@ -1425,18 +1508,37 @@ fn compute_roi_crop_box_rs(
     pred_dy: f64,
     expand_factor: f64,
     padding_ratio: f64,
+    speed_norm_s: f64,
 ) -> (f64, f64, f64, f64) {
     let bw = (max_x - min_x).max(0.06);
     let bh = (max_y - min_y).max(0.06);
     let cx = 0.5 * (min_x + max_x);
     let cy = 0.5 * (min_y + max_y);
-    let expand = expand_factor.max(1.0 + 2.0 * padding_ratio.max(0.45));
+    let pdx = pred_dx.clamp(-0.14, 0.14);
+    let pdy = pred_dy.clamp(-0.14, 0.14);
+    let speed = if speed_norm_s >= 0.0 {
+        speed_norm_s
+    } else {
+        pdx.hypot(pdy) * 30.0
+    };
+    let speed_boost = if speed > 1.2 {
+        ((speed - 1.2) / 1.2).clamp(0.0, 1.0) * 0.6
+    } else {
+        0.0
+    };
+    let base_expand = expand_factor.max(1.0 + 2.0 * padding_ratio.max(0.45));
+    let expand = (base_expand + speed_boost).min(3.2);
     let side = bw.max(bh) * expand;
-    let pred_cx = (cx + pred_dx * 0.5).clamp(0.0, 1.0);
-    let pred_cy = (cy + pred_dy * 0.5).clamp(0.0, 1.0);
-    let rx0 = (pred_cx - 0.5 * side).max(0.0);
-    let ry0 = (pred_cy - 0.5 * side).max(0.0);
-    (rx0, ry0, side.min(1.0 - rx0), side.min(1.0 - ry0))
+    let pred_cx = (cx + pdx * 0.85).clamp(0.0, 1.0);
+    let pred_cy = (cy + pdy * 0.85).clamp(0.0, 1.0);
+    let rx0 = (pred_cx - 0.5 * side).clamp(0.0, 1.0);
+    let ry0 = (pred_cy - 0.5 * side).clamp(0.0, 1.0);
+    (
+        rx0,
+        ry0,
+        side.min(1.0 - rx0).max(0.0),
+        side.min(1.0 - ry0).max(0.0),
+    )
 }
 
 #[pyfunction]
@@ -1522,6 +1624,13 @@ impl RustKalmanVelocityPredictor2D {
     }
 
     fn update(&mut self, meas_x: f64, meas_y: f64, t_sec: f64) -> (f64, f64) {
+        if !meas_x.is_finite() || !meas_y.is_finite() || !t_sec.is_finite() {
+            return if self.initialized {
+                (self.x.clamp(0.0, 1.0), self.y.clamp(0.0, 1.0))
+            } else {
+                (0.5, 0.5)
+            };
+        }
         if !self.initialized || self.last_t.is_none() {
             self.initialized = true;
             self.x = meas_x;
@@ -1544,14 +1653,21 @@ impl RustKalmanVelocityPredictor2D {
         self.p_pos = self.p_pos + self.p_vel * (dt * dt) + self.q * dt;
         self.p_vel += self.q;
 
-        let k_pos = self.p_pos / (self.p_pos + self.r).max(1e-6);
+        // High active measurement trust (pos_gain >= 0.96 -> <= 2px at 1080p) + zero forward overshoot on deceleration/corners.
+        let prev_vx = self.vx;
+        let prev_vy = self.vy;
+        let raw_k = self.p_pos / (self.p_pos + self.r * 0.02).max(1e-9);
+        let mut k_pos = raw_k.clamp(0.96, 1.0);
+        if (px - meas_x) * prev_vx + (py - meas_y) * prev_vy > 0.0 {
+            k_pos = 1.0;
+        }
         self.x = px + k_pos * (meas_x - px);
         self.y = py + k_pos * (meas_y - py);
         let raw_vx = (meas_x - prev_mx) / dt;
         let raw_vy = (meas_y - prev_my) / dt;
         self.vx = (0.35 * self.vx + 0.65 * raw_vx).clamp(-2.5, 2.5);
         self.vy = (0.35 * self.vy + 0.65 * raw_vy).clamp(-2.5, 2.5);
-        self.p_pos = (1.0 - k_pos) * self.p_pos;
+        self.p_pos = ((1.0 - k_pos) * self.p_pos).max(1e-4);
 
         (self.x.clamp(0.0, 1.0), self.y.clamp(0.0, 1.0))
     }
@@ -1560,6 +1676,9 @@ impl RustKalmanVelocityPredictor2D {
     fn predict_dropout(&mut self, t_sec: f64, damping: f64) -> Option<(f64, f64)> {
         if !self.initialized {
             return None;
+        }
+        if !t_sec.is_finite() || !damping.is_finite() {
+            return Some((self.x.clamp(0.0, 1.0), self.y.clamp(0.0, 1.0)));
         }
         let last_t = self.last_t?;
         let dt = (t_sec - last_t).clamp(0.0, 0.12);
@@ -1609,9 +1728,9 @@ impl RustGestureStateMachine {
     #[pyo3(signature = (
         min_hold_frames = 3,
         min_hold_sec = 0.080,
-        grace_period_sec = 0.160,
-        min_cutoff = 1.45,
-        beta = 0.020,
+        grace_period_sec = 0.180,
+        min_cutoff = 2.4,
+        beta = 6.5,
         d_cutoff = 1.0,
         frame_w = 640,
         frame_h = 480,
@@ -1674,6 +1793,13 @@ impl RustGestureStateMachine {
     fn set_frame_size(&mut self, w: usize, h: usize) {
         self.frame_w = w.max(1);
         self.frame_h = h.max(1);
+    }
+
+    fn set_one_euro_min_cutoff(&mut self, min_cutoff: f64) {
+        if min_cutoff.is_finite() && min_cutoff > 0.0 {
+            self.cursor_filter.fx.min_cutoff = min_cutoff;
+            self.cursor_filter.fy.min_cutoff = min_cutoff;
+        }
     }
 
     fn reset(&mut self) {

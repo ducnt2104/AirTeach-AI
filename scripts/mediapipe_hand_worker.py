@@ -14,8 +14,9 @@ deployments (`AirTeach-AI.exe`) operate identically:
    - LAB L-channel CLAHE (`tileGridSize=(8, 8)`, dynamic `clipLimit` in `[1.5, 4.0]`).
    - Controlled Unsharp Masking (`1.45 * img - 0.45 * gaussian_blur`).
    - Blur Quality Gate via `cv2.Laplacian(gray, cv2.CV_64F).var()`.
-2. MediaPipe Hand Landmarker (`model_complexity=1` Full, `min_detection_confidence=0.6`,
-   `min_tracking_confidence=0.7`) + ROI Dynamic Zoom Crop (`< 8%` bbox area -> `+35%` padding ->
+2. MediaPipe Hand Landmarker (`model_complexity=1` Full, `min_detection_confidence=0.35`,
+   `min_presence_confidence=0.35`, `min_tracking_confidence=0.40`, `grace_period_ms=180.0`,
+   `voting_window_size=7`, `voting_min_votes=3`) + ROI Dynamic Zoom Crop (`< 8%` bbox area -> `+35%` padding ->
    `384x384` `cv2.INTER_CUBIC`) + 3D Vector Joint-Angle Classification (`arccos(dot(u,v)/(|u||v|))`).
 3. 5-Point Canonical `112x112` Affine Face Alignment (`cv2.estimateAffinePartial2D` + `cv2.warpAffine`)
    + 512-D ArcFace / 128-D SFace Deep Embedding Extraction.
@@ -54,6 +55,13 @@ if hasattr(cv2, "setLogLevel"):
 
 HAND_MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
 FACE_MODEL_URL = "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite"
+
+HAND_MIN_DETECTION_CONFIDENCE = 0.35
+HAND_MIN_PRESENCE_CONFIDENCE = 0.35
+HAND_MIN_TRACKING_CONFIDENCE = 0.40
+GRACE_PERIOD_MS = 180.0
+VOTING_WINDOW_SIZE = 7
+VOTING_MIN_VOTES = 3
 
 ARCFACE_TEMPLATE_112 = np.array(
     [
@@ -372,9 +380,9 @@ def standalone_main():
         base_options=mp_python.BaseOptions(model_asset_path=str(hand_model_path)),
         running_mode=vision.RunningMode.IMAGE,
         num_hands=2,
-        min_hand_detection_confidence=0.60,
-        min_hand_presence_confidence=0.60,
-        min_tracking_confidence=0.70,
+        min_hand_detection_confidence=HAND_MIN_DETECTION_CONFIDENCE,
+        min_hand_presence_confidence=HAND_MIN_PRESENCE_CONFIDENCE,
+        min_tracking_confidence=HAND_MIN_TRACKING_CONFIDENCE,
     )
     hand_detector = vision.HandLandmarker.create_from_options(hand_opts)
 

@@ -32,27 +32,27 @@ except Exception as exc:  # pragma: no cover
 Point2D = Tuple[float, float]
 
 
-def make_one_euro_1d(min_cutoff: float = 1.35, beta: float = 0.015, d_cutoff: float = 1.0):
+def make_one_euro_1d(min_cutoff: float = 2.4, beta: float = 6.5, d_cutoff: float = 1.0):
     if HAS_RUST_CORE and hasattr(_rs, "RustOneEuroFilter1D"):
         return _rs.RustOneEuroFilter1D(float(min_cutoff), float(beta), float(d_cutoff))
     return None
 
 
-def make_one_euro_2d(min_cutoff: float = 1.35, beta: float = 0.015, d_cutoff: float = 1.0):
+def make_one_euro_2d(min_cutoff: float = 2.4, beta: float = 6.5, d_cutoff: float = 1.0):
     if HAS_RUST_CORE and hasattr(_rs, "RustOneEuroFilter2D"):
         return _rs.RustOneEuroFilter2D(float(min_cutoff), float(beta), float(d_cutoff))
     return None
 
 
-def make_one_euro_3d(min_cutoff: float = 1.35, beta: float = 0.015, d_cutoff: float = 1.0):
+def make_one_euro_3d(min_cutoff: float = 2.4, beta: float = 6.5, d_cutoff: float = 1.0):
     if HAS_RUST_CORE and hasattr(_rs, "RustOneEuroFilter3D"):
         return _rs.RustOneEuroFilter3D(float(min_cutoff), float(beta), float(d_cutoff))
     return None
 
 
 def make_kinematic_60hz_extrapolator(
-    min_cutoff: float = 0.8,
-    beta: float = 0.04,
+    min_cutoff: float = 8.0,
+    beta: float = 6.5,
     d_cutoff: float = 1.0,
     max_stale_sec: float = 0.16,
 ):
@@ -220,6 +220,7 @@ def compute_roi_crop_box_fast(
     pred_dy: float = 0.0,
     expand_factor: float = 2.2,
     padding_ratio: float = 0.45,
+    speed_norm_s: float = -1.0,
 ) -> List[float]:
     if HAS_RUST_CORE and hasattr(_rs, "compute_roi_crop_box_rs"):
         rx0, ry0, rw, rh = _rs.compute_roi_crop_box_rs(
@@ -231,19 +232,25 @@ def compute_roi_crop_box_fast(
             float(pred_dy),
             float(expand_factor),
             float(padding_ratio),
+            float(speed_norm_s),
         )
         return [float(rx0), float(ry0), float(rw), float(rh)]
     bw = max(0.06, max_x - min_x)
     bh = max(0.06, max_y - min_y)
     cx = 0.5 * (min_x + max_x)
     cy = 0.5 * (min_y + max_y)
-    expand = max(expand_factor, 1.0 + 2.0 * max(0.45, padding_ratio))
+    pdx = max(-0.14, min(0.14, float(pred_dx)))
+    pdy = max(-0.14, min(0.14, float(pred_dy)))
+    speed = float(speed_norm_s) if speed_norm_s >= 0.0 else math.hypot(pdx, pdy) * 30.0
+    speed_boost = max(0.0, min(1.0, (speed - 1.2) / 1.2)) * 0.6 if speed > 1.2 else 0.0
+    base_expand = max(float(expand_factor), 1.0 + 2.0 * max(0.45, float(padding_ratio)))
+    expand = min(3.2, base_expand + speed_boost)
     side = max(bw, bh) * expand
-    pred_cx = max(0.0, min(1.0, cx + pred_dx * 0.5))
-    pred_cy = max(0.0, min(1.0, cy + pred_dy * 0.5))
-    rx0 = max(0.0, pred_cx - 0.5 * side)
-    ry0 = max(0.0, pred_cy - 0.5 * side)
-    return [rx0, ry0, min(1.0 - rx0, side), min(1.0 - ry0, side)]
+    pred_cx = max(0.0, min(1.0, cx + pdx * 0.85))
+    pred_cy = max(0.0, min(1.0, cy + pdy * 0.85))
+    rx0 = max(0.0, min(1.0, pred_cx - 0.5 * side))
+    ry0 = max(0.0, min(1.0, pred_cy - 0.5 * side))
+    return [rx0, ry0, max(0.0, min(1.0 - rx0, side)), max(0.0, min(1.0 - ry0, side))]
 
 
 def make_kalman_predictor_2d(process_noise: float = 0.04, meas_noise: float = 0.0015):
@@ -256,9 +263,9 @@ def make_gesture_state_machine(
     *,
     min_hold_frames: int = 3,
     min_hold_sec: float = 0.080,
-    grace_period_sec: float = 0.160,
-    min_cutoff: float = 1.45,
-    beta: float = 0.020,
+    grace_period_sec: float = 0.180,
+    min_cutoff: float = 2.4,
+    beta: float = 6.5,
     d_cutoff: float = 1.0,
     frame_w: int = 640,
     frame_h: int = 480,

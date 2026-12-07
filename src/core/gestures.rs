@@ -9,6 +9,7 @@
 use crate::core::hand_tracker::{landmark_idx::*, HandLandmarks, Landmark3D};
 use crate::core::stroke_engine::{interpolate_bridge_points_2d, Point2D};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 
 /// Recommended stability window in frames (~180ms at 30 FPS; strictly within 5-8 frames).
 pub const DEFAULT_GESTURE_HOLD_FRAMES: u8 = 6;
@@ -21,8 +22,10 @@ pub const DEFAULT_GRACE_PERIOD_SEC: f64 = 0.150;
 pub const PINCH_ENTER_THRESHOLD: f32 = 0.28;
 pub const PINCH_EXIT_THRESHOLD: f32 = 0.40;
 pub const PINCH_ENTER_MIN_FRAMES: u8 = 3;
+pub const INDEX_RELEASE_MIN_FRAMES: u8 = 3;
+pub const INDEX_RELEASE_MIN_MS: f64 = 85.0;
 pub const TAIL_TRIM_MS: f64 = 105.0;
-pub const DRAWING_GRACE_PERIOD_MS: f64 = 150.0;
+pub const DRAWING_GRACE_PERIOD_MS: f64 = 180.0;
 pub const MAX_JUMP_DISTANCE_PX: f32 = 260.0;
 pub const STROKE_INTERP_STEP_PX: f32 = 10.0;
 pub const CANCEL_HOLD_MS: f64 = 150.0;
@@ -71,6 +74,7 @@ impl LeftGesture {
 pub enum RightGesture {
     Idle,
     DrawStroke,
+    Hover,
     HoverTwoFingers,
     ThreeFingerUndo,
     PinchToolSelect,
@@ -85,6 +89,7 @@ impl RightGesture {
         match self {
             Self::Idle => "Chờ tay",
             Self::DrawStroke => "Đang Vẽ (Kẹp / 1 Ngón)",
+            Self::Hover => "Di chuyển (Hover)",
             Self::HoverTwoFingers => "Di chuyển (Mở tay / 2 Ngón)",
             Self::ThreeFingerUndo => "Hoàn tác (3 Ngón)",
             Self::PinchToolSelect => "Vẽ Kẹp Ngón (Pinch < 0.28)",
@@ -99,9 +104,10 @@ impl RightGesture {
         match self {
             Self::Idle => "Trạng thái: Chờ tay",
             Self::DrawStroke | Self::PinchToolSelect => "Trạng thái: Đang Vẽ",
-            Self::HoverTwoFingers | Self::LaserPointer | Self::FistClench => {
-                "Trạng thái: Di chuyển"
-            }
+            Self::Hover
+            | Self::HoverTwoFingers
+            | Self::LaserPointer
+            | Self::FistClench => "Trạng thái: Di chuyển",
             Self::ThreeFingerUndo => "Trạng thái: Hoàn tác",
             Self::SelectBoxVShape => "Trạng thái: Khoanh vùng AI",
             Self::PalmEraser => "Trạng thái: Tẩy",
@@ -464,12 +470,12 @@ pub fn classify_right_hand_with_hysteresis(
         return (RightGesture::DrawStroke, index_tip_pt, palm_scale);
     }
 
-    // 7. Loose fist fallback
+    // 7. Loose fist / ambiguous pose fallback -> Hover
     if !index_up && !middle_up && !ring_up && !pinky_up {
         return (RightGesture::FistClench, lm[MIDDLE_MCP].to_2d(), palm_scale);
     }
 
-    (RightGesture::HoverTwoFingers, index_tip_pt, palm_scale)
+    (RightGesture::Hover, index_tip_pt, palm_scale)
 }
 
 /// Stateless Right Hand classification wrapper.
@@ -861,9 +867,16 @@ pub struct DrawingStepResult {
     pub gap_bridged: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawTriggerSource {
+    None,
+    Pinch,
+    Index,
+}
+
 /// 4-Tier Zero-Stray-Stroke Drawing FSM Controller (Rust runtime parity with cv_engine/drawing_fsm.py).
-/// - Schmitt trigger on pinch_ratio: enter DRAWING < 0.28 for >= 3 frames; release to HOVER > 0.40.
-/// - Transient dropout Grace Period (`150ms`): holds DRAWING state when tracking drops briefly.
+/// - Schmitt trigger on pinch_ratio: enter DRAWING < 0.28 for >= 3 frames; release to HOVER > 0.40 (optional INDEX draw with >= 3 frames / >= 85 ms release hysteresis).
+/// - Transient dropout Grace Period (`180ms`): holds DRAWING state when tracking drops briefly.
 /// - Gap Bridging & Velocity Interpolation (`<= 260px` max jump guard): avoids stray cross-screen lines while smoothing fast sweeps.
 /// - Pre-release ring buffer tail trimming: drops points in the final 105ms (90-120ms) on release/cancel.
 /// - Instant Cancel via OPEN_PALM (150ms), FIST (150ms), or Esc -> discards/rolls back + 300ms pen lock.
@@ -874,6 +887,10 @@ pub struct DrawingController4Tier {
     pub hold_to_snap_ready: bool,
     pub grace_period_ms: f64,
     pub max_jump_distance_px: f32,
+    pub allow_index_point_draw: bool,
+    draw_trigger_source: DrawTriggerSource,
+    index_release_streak: u8,
+    index_release_since_ms: Option<f64>,
     pinch_enter_count: u8,
     locked_until_ms: f64,
     last_commit_ms: f64,
@@ -903,6 +920,10 @@ impl DrawingController4Tier {
             hold_to_snap_ready: false,
             grace_period_ms: DRAWING_GRACE_PERIOD_MS,
             max_jump_distance_px: MAX_JUMP_DISTANCE_PX,
+            allow_index_point_draw: false,
+            draw_trigger_source: DrawTriggerSource::None,
+            index_release_streak: 0,
+            index_release_since_ms: None,
             pinch_enter_count: 0,
             locked_until_ms: -1e9,
             last_commit_ms: -1e9,
@@ -917,6 +938,10 @@ impl DrawingController4Tier {
             last_motion_ms: 0.0,
             last_motion_pt: None,
         }
+    }
+
+    pub fn set_allow_index_point_draw(&mut self, allow: bool) {
+        self.allow_index_point_draw = allow;
     }
 
     pub fn active_points(&self) -> Vec<Point2D> {
@@ -1021,6 +1046,9 @@ impl DrawingController4Tier {
         // 1. Keyboard Esc -> Immediate Cancel + 300ms Pen Lock Cooldown
         if esc_pressed {
             self.pinch_enter_count = 0;
+            self.draw_trigger_source = DrawTriggerSource::None;
+            self.index_release_streak = 0;
+            self.index_release_since_ms = None;
             self.in_grace_dropout = false;
             self.locked_until_ms = t_ms + PEN_LOCK_COOLDOWN_MS;
             self.hud_mode = DrawingHudMode::LockedCooldown;
@@ -1100,6 +1128,9 @@ impl DrawingController4Tier {
                 self.cancel_candidate = None;
                 self.cancel_since_ms = None;
                 self.pinch_enter_count = 0;
+                self.draw_trigger_source = DrawTriggerSource::None;
+                self.index_release_streak = 0;
+                self.index_release_since_ms = None;
                 self.in_grace_dropout = false;
                 self.locked_until_ms = t_ms + PEN_LOCK_COOLDOWN_MS;
                 self.eraser_suppress_until_ms = t_ms + 550.0;
@@ -1162,9 +1193,10 @@ impl DrawingController4Tier {
 
         let undo_rem = (UNDO_COOLDOWN_MS - (t_ms - self.last_undo_ms)).max(0.0) as f32;
 
-        // 5. Schmitt Trigger State Transitions (`< 0.28` >= 3 frames -> Drawing; `> 0.40` -> Hover)
+        // 5. Schmitt Trigger State Transitions (`< 0.28` >= 3 frames -> Drawing; `> 0.40` -> Hover;
+        //    INDEX trigger requires `>= 3` flicker frames or `>= 85 ms` before release)
         if was_drawing {
-            if !hand_present || cursor_board.is_none() {
+            let should_release = if !hand_present || cursor_board.is_none() {
                 if (t_ms - self.last_drawing_seen_ms) <= self.grace_period_ms {
                     self.in_grace_dropout = true;
                     self.hud_mode = DrawingHudMode::Drawing;
@@ -1179,16 +1211,52 @@ impl DrawingController4Tier {
                         gap_bridged: false,
                     };
                 }
-            }
-
-            let should_release = !hand_present
-                || cursor_board.is_none()
-                || (pinch_ratio.map(|r| r > PINCH_EXIT_THRESHOLD).unwrap_or(true)
-                    && self.cancel_candidate.is_none());
+                true
+            } else if self.draw_trigger_source == DrawTriggerSource::Index {
+                let is_pinch_keep = pinch_ratio.map(|r| r < PINCH_ENTER_THRESHOLD).unwrap_or(false);
+                if is_pinch_keep {
+                    self.draw_trigger_source = DrawTriggerSource::Pinch;
+                    self.index_release_streak = 0;
+                    self.index_release_since_ms = None;
+                    false
+                } else if matches!(raw_pose, RightGesture::DrawStroke | RightGesture::PinchToolSelect)
+                    || self.cancel_candidate.is_some()
+                {
+                    self.index_release_streak = 0;
+                    self.index_release_since_ms = None;
+                    false
+                } else if matches!(
+                    raw_pose,
+                    RightGesture::HoverTwoFingers
+                        | RightGesture::ThreeFingerUndo
+                        | RightGesture::PalmEraser
+                        | RightGesture::FistClench
+                ) {
+                    self.index_release_streak = 0;
+                    self.index_release_since_ms = None;
+                    true
+                } else {
+                    // Hover / Idle / LaserPointer pose flicker: require >= 3 frames OR >= 85 ms
+                    self.index_release_streak = self.index_release_streak.saturating_add(1);
+                    if self.index_release_since_ms.is_none() {
+                        self.index_release_since_ms = Some(t_ms);
+                    }
+                    let rel_elapsed = t_ms - self.index_release_since_ms.unwrap_or(t_ms);
+                    self.index_release_streak >= INDEX_RELEASE_MIN_FRAMES
+                        || rel_elapsed >= INDEX_RELEASE_MIN_MS
+                }
+            } else {
+                pinch_ratio.map(|r| r > PINCH_EXIT_THRESHOLD).unwrap_or(true)
+                    && !(self.allow_index_point_draw && raw_pose == RightGesture::DrawStroke)
+                    && self.cancel_candidate.is_none()
+            };
             if should_release {
                 self.in_grace_dropout = false;
                 let committed = self.trim_ring_tail_and_extract();
                 self.pinch_enter_count = 0;
+                self.draw_trigger_source = DrawTriggerSource::None;
+                self.index_release_streak = 0;
+                self.index_release_since_ms = None;
                 self.hud_mode = DrawingHudMode::Hover;
                 if committed.len() >= 2 {
                     self.last_commit_ms = t_ms;
@@ -1225,6 +1293,9 @@ impl DrawingController4Tier {
                         self.in_grace_dropout = false;
                         let committed = self.trim_ring_tail_and_extract();
                         self.pinch_enter_count = 0;
+                        self.draw_trigger_source = DrawTriggerSource::None;
+                        self.index_release_streak = 0;
+                        self.index_release_since_ms = None;
                         self.hud_mode = DrawingHudMode::Hover;
                         if committed.len() >= 2 {
                             self.last_commit_ms = t_ms;
@@ -1281,6 +1352,7 @@ impl DrawingController4Tier {
         }
 
         // Not drawing -> check Schmitt Pinch Entry (`pinch_ratio < 0.28` held >= 3 frames)
+        // or optional INDEX pointing draw entry
         let pinch_down = hand_present
             && cursor_board.is_some()
             && pinch_ratio.map(|r| r < PINCH_ENTER_THRESHOLD).unwrap_or(false)
@@ -1288,10 +1360,21 @@ impl DrawingController4Tier {
                 raw_pose,
                 RightGesture::PalmEraser | RightGesture::FistClench | RightGesture::ThreeFingerUndo
             );
-        if pinch_down {
+        let index_down = hand_present
+            && cursor_board.is_some()
+            && self.allow_index_point_draw
+            && raw_pose == RightGesture::DrawStroke;
+        if pinch_down || index_down {
             self.pinch_enter_count = self.pinch_enter_count.saturating_add(1);
             if self.pinch_enter_count >= PINCH_ENTER_MIN_FRAMES {
                 self.pinch_enter_count = 0;
+                self.draw_trigger_source = if pinch_down {
+                    DrawTriggerSource::Pinch
+                } else {
+                    DrawTriggerSource::Index
+                };
+                self.index_release_streak = 0;
+                self.index_release_since_ms = None;
                 self.in_grace_dropout = false;
                 self.last_drawing_seen_ms = t_ms;
                 self.hud_mode = DrawingHudMode::Drawing;
@@ -1364,6 +1447,154 @@ impl DrawingController4Tier {
             in_grace_period: false,
             gap_bridged: false,
         }
+    }
+}
+
+/// Slide / Scroll Navigation Swipe Detector matching `RustSwipeDetector`:
+/// Excludes active drawing & action poses (`"INDEX"`, `"PINCH"`, `"FIST"`, `"THREE_FINGERS"`,
+/// `"QUESTION_HOLD"`) from both horizontal and vertical swipe triggers.
+pub struct SwipeDetector {
+    pub swipe_cooldown_sec: f64,
+    pub swipe_min_dx: f64,
+    pub swipe_min_vel: f64,
+    pub swipe_window_sec: f64,
+    pub vertical_cooldown_sec: f64,
+    pub vertical_min_dy: f64,
+    pub vertical_min_vel: f64,
+    trail: VecDeque<(f64, f64, f64)>,
+    last_trigger_ts: f64,
+    last_vert_trigger_ts: f64,
+}
+
+impl Default for SwipeDetector {
+    fn default() -> Self {
+        Self::new(0.60, 0.16, 0.85, 0.28, 0.45, 0.14, 0.75)
+    }
+}
+
+impl SwipeDetector {
+    pub fn new(
+        swipe_cooldown_sec: f64,
+        swipe_min_dx: f64,
+        swipe_min_vel: f64,
+        swipe_window_sec: f64,
+        vertical_cooldown_sec: f64,
+        vertical_min_dy: f64,
+        vertical_min_vel: f64,
+    ) -> Self {
+        Self {
+            swipe_cooldown_sec: swipe_cooldown_sec.max(0.25),
+            swipe_min_dx: swipe_min_dx.max(0.08),
+            swipe_min_vel: swipe_min_vel.max(0.35),
+            swipe_window_sec: swipe_window_sec.max(0.12),
+            vertical_cooldown_sec: vertical_cooldown_sec.max(0.25),
+            vertical_min_dy: vertical_min_dy.max(0.07),
+            vertical_min_vel: vertical_min_vel.max(0.30),
+            trail: VecDeque::with_capacity(24),
+            last_trigger_ts: -1e9,
+            last_vert_trigger_ts: -1e9,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.trail.clear();
+    }
+
+    pub fn push_and_check_gesture(
+        &mut self,
+        x: f64,
+        y: f64,
+        now: f64,
+        gesture: RightGesture,
+    ) -> (Option<&'static str>, Option<&'static str>, f64) {
+        let tag = match gesture {
+            RightGesture::DrawStroke => "INDEX",
+            RightGesture::PinchToolSelect => "PINCH",
+            RightGesture::FistClench => "FIST",
+            RightGesture::ThreeFingerUndo => "THREE_FINGERS",
+            RightGesture::SelectBoxVShape => "QUESTION_HOLD",
+            RightGesture::PalmEraser => "OPEN_PALM",
+            RightGesture::HoverTwoFingers => "TWO_FINGERS",
+            RightGesture::Hover => "HOVER",
+            RightGesture::Idle | RightGesture::LaserPointer => "UNKNOWN",
+        };
+        self.push_and_check(x, y, now, tag)
+    }
+
+    pub fn push_and_check(
+        &mut self,
+        x: f64,
+        y: f64,
+        now: f64,
+        pose_tag: &str,
+    ) -> (Option<&'static str>, Option<&'static str>, f64) {
+        let pose_up = pose_tag.to_ascii_uppercase();
+        if matches!(
+            pose_up.as_str(),
+            "INDEX" | "PINCH" | "FIST" | "THREE_FINGERS" | "QUESTION_HOLD"
+        ) {
+            self.trail.clear();
+            return (None, None, 0.0);
+        }
+
+        if self.trail.len() >= 24 {
+            self.trail.pop_front();
+        }
+        self.trail.push_back((x, y, now));
+        while let Some(&(_, _, ot)) = self.trail.front() {
+            if now - ot > self.swipe_window_sec {
+                self.trail.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        let cooldown_ok = (now - self.last_trigger_ts) >= self.swipe_cooldown_sec;
+        let vert_ok = (now - self.last_vert_trigger_ts) >= self.vertical_cooldown_sec;
+        let allow_nav =
+            pose_up == "OPEN_PALM" || pose_up == "TWO_FINGERS" || pose_up == "HOVER";
+        let allow_vert = allow_nav;
+
+        if allow_nav && self.trail.len() >= 3 {
+            for &(ox, oy, ot) in &self.trail {
+                let dt = now - ot;
+                if dt < 0.04 || dt > self.swipe_window_sec {
+                    continue;
+                }
+                let dx = x - ox;
+                let dy = y - oy;
+                let vel_x = dx.abs() / dt;
+                let vel_y = dy.abs() / dt;
+                if cooldown_ok
+                    && dx.abs() >= self.swipe_min_dx
+                    && vel_x >= self.swipe_min_vel
+                    && dx.abs() >= 1.8 * dy.abs()
+                {
+                    self.last_trigger_ts = now;
+                    self.trail.clear();
+                    return if dx < 0.0 {
+                        (Some("SLIDE_NEXT"), Some("LEFT"), 0.0)
+                    } else {
+                        (Some("SLIDE_PREV"), Some("RIGHT"), 0.0)
+                    };
+                }
+                if allow_vert
+                    && vert_ok
+                    && dy.abs() >= self.vertical_min_dy
+                    && vel_y >= self.vertical_min_vel
+                    && dy.abs() >= 1.8 * dx.abs()
+                {
+                    self.last_vert_trigger_ts = now;
+                    self.trail.clear();
+                    return if dy < 0.0 {
+                        (Some("SCROLL_DOWN"), Some("UP"), 0.38)
+                    } else {
+                        (Some("SCROLL_UP"), Some("DOWN"), -0.38)
+                    };
+                }
+            }
+        }
+        (None, None, 0.0)
     }
 }
 
@@ -2002,5 +2233,144 @@ mod tests {
         let (_, ang_zero) =
             classify_finger_flexion_3d(&h_ext.landmarks, INDEX_MCP, INDEX_PIP, INDEX_DIP, INDEX_TIP);
         assert!(ang_zero.is_finite());
+    }
+
+    #[test]
+    fn test_index_release_hysteresis_and_swipe_pose_exclusions() {
+        let mut ctrl = DrawingController4Tier::new();
+        ctrl.set_allow_index_point_draw(true);
+
+        // Enter via INDEX pose (unpinched, pinch_ratio = 0.65)
+        for i in 0..3 {
+            let r = ctrl.step(
+                i as f64 * 20.0,
+                true,
+                Some(Point2D::new(100.0 + i as f32 * 8.0, 200.0)),
+                Some(0.65),
+                RightGesture::DrawStroke,
+                false,
+                false,
+                false,
+                false,
+            );
+            if i == 2 {
+                assert_eq!(r.action, DrawingFsmAction::BeginStroke);
+            }
+        }
+
+        // 2 frames of HOVER / Idle flicker (< 3 frames and < 85ms) must NOT drop stroke
+        for (k, pose) in [RightGesture::Hover, RightGesture::Idle].iter().enumerate() {
+            let r = ctrl.step(
+                60.0 + k as f64 * 20.0,
+                true,
+                Some(Point2D::new(130.0 + k as f32 * 5.0, 200.0)),
+                Some(0.65),
+                *pose,
+                false,
+                false,
+                false,
+                false,
+            );
+            assert_eq!(r.hud_mode, DrawingHudMode::Drawing);
+            assert_eq!(r.action, DrawingFsmAction::AppendPoint);
+        }
+
+        // Recover INDEX resets flicker counter and continue drawing past 105ms tail-trim window
+        for step in 0..8 {
+            let t = 95.0 + step as f64 * 25.0;
+            let recover = ctrl.step(
+                t,
+                true,
+                Some(Point2D::new(145.0 + step as f32 * 8.0, 200.0)),
+                Some(0.65),
+                RightGesture::DrawStroke,
+                false,
+                false,
+                false,
+                false,
+            );
+            assert_eq!(recover.action, DrawingFsmAction::AppendPoint);
+        }
+
+        // Explicit HoverTwoFingers commits immediately in 1 step
+        let explicit_stop = ctrl.step(
+            310.0,
+            true,
+            Some(Point2D::new(220.0, 200.0)),
+            Some(0.65),
+            RightGesture::HoverTwoFingers,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(explicit_stop.hud_mode, DrawingHudMode::Hover);
+        assert!(matches!(explicit_stop.action, DrawingFsmAction::CommitStrokeTrimmed(_)));
+
+        // Re-enter INDEX and verify >= 3 consecutive Hover flicker frames commit cleanly
+        for i in 0..3 {
+            let t = 400.0 + i as f64 * 20.0;
+            let r = ctrl.step(
+                t,
+                true,
+                Some(Point2D::new(100.0 + i as f32 * 8.0, 200.0)),
+                Some(0.65),
+                RightGesture::DrawStroke,
+                false,
+                false,
+                false,
+                false,
+            );
+            if i == 2 {
+                assert_eq!(r.action, DrawingFsmAction::BeginStroke);
+            }
+        }
+        for step in 0..8 {
+            let t = 460.0 + step as f64 * 25.0;
+            ctrl.step(
+                t,
+                true,
+                Some(Point2D::new(130.0 + step as f32 * 8.0, 200.0)),
+                Some(0.65),
+                RightGesture::DrawStroke,
+                false,
+                false,
+                false,
+                false,
+            );
+        }
+        // Frame 1 and 2 of Hover flicker hold Drawing; Frame 3 commits
+        let f1 = ctrl.step(660.0, true, Some(Point2D::new(210.0, 200.0)), Some(0.65), RightGesture::Hover, false, false, false, false);
+        assert_eq!(f1.hud_mode, DrawingHudMode::Drawing);
+        let f2 = ctrl.step(680.0, true, Some(Point2D::new(215.0, 200.0)), Some(0.65), RightGesture::Hover, false, false, false, false);
+        assert_eq!(f2.hud_mode, DrawingHudMode::Drawing);
+        let f3 = ctrl.step(700.0, true, Some(Point2D::new(220.0, 200.0)), Some(0.65), RightGesture::Hover, false, false, false, false);
+        assert_eq!(f3.hud_mode, DrawingHudMode::Hover);
+        assert!(matches!(f3.action, DrawingFsmAction::CommitStrokeTrimmed(_)));
+
+        // SwipeDetector must ignore INDEX, PINCH, FIST, THREE_FINGERS, QUESTION_HOLD
+        let mut swipe = SwipeDetector::default();
+        for excluded in ["INDEX", "PINCH", "FIST", "THREE_FINGERS", "QUESTION_HOLD"] {
+            swipe.reset();
+            for step in 0..8 {
+                let t = step as f64 * 0.025;
+                let x = 0.85 - step as f64 * 0.09;
+                let (h_ev, v_ev, _) = swipe.push_and_check(x, 0.5, t, excluded);
+                assert!(h_ev.is_none() && v_ev.is_none(), "{excluded} falsely triggered swipe");
+            }
+        }
+        // OPEN_PALM fast leftward swipe must still trigger SLIDE_NEXT
+        swipe.reset();
+        let mut triggered = None;
+        for step in 0..8 {
+            let t = 5.0 + step as f64 * 0.025;
+            let x = 0.85 - step as f64 * 0.09;
+            let (h_ev, _, _) = swipe.push_and_check(x, 0.5, t, "OPEN_PALM");
+            if h_ev.is_some() {
+                triggered = h_ev;
+                break;
+            }
+        }
+        assert_eq!(triggered, Some("SLIDE_NEXT"));
     }
 }

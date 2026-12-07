@@ -131,10 +131,16 @@ class LocalResponseCache:
             _LOGGER.warning("Cannot init local AI cache DB at %s: %s", self.db_path, exc)
 
     @staticmethod
-    def make_key(model_id: str, prompt: str, png_bytes: Optional[bytes] = None) -> str:
+    def make_key(
+        model_id: str,
+        prompt: str,
+        png_bytes: Optional[bytes] = None,
+        system_prompt: str = "",
+    ) -> str:
         norm_prompt = " ".join((prompt or "").strip().lower().split())
+        norm_sys = " ".join((system_prompt or "").strip().lower().split())
         h = hashlib.sha256()
-        h.update(f"{model_id.strip().lower()}|{norm_prompt}|".encode("utf-8"))
+        h.update(f"{model_id.strip().lower()}|{norm_sys}|{norm_prompt}|".encode("utf-8"))
         if png_bytes:
             h.update(hashlib.sha256(png_bytes).digest())
         return h.hexdigest()
@@ -546,7 +552,12 @@ class LocalAIManager:
             if (self.routing_mode == AiRoutingMode.LOCAL or (self.routing_mode == AiRoutingMode.HYBRID and active_local_ready))
             else (cloud_model or DEFAULT_GEMINI_MODEL)
         )
-        cache_key = self.cache.make_key(cache_model, prompt, compressed_png)
+        cache_key = self.cache.make_key(
+            cache_model,
+            prompt,
+            compressed_png,
+            system_prompt=system_prompt,
+        )
         if use_cache and not structured_json:
             cached = self.cache.get(cache_key)
             if cached:

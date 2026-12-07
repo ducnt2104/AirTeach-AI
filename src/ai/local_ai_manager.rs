@@ -146,9 +146,23 @@ impl LocalAIManager {
         user_prompt: &str,
         base64_png: Option<&str>,
     ) -> Vec<Value> {
+        Self::build_sliding_messages_with_system(
+            IMMUTABLE_LOCAL_SYSTEM_PREFIX,
+            history,
+            user_prompt,
+            base64_png,
+        )
+    }
+
+    pub fn build_sliding_messages_with_system(
+        system_prefix: &str,
+        history: &[(String, String)],
+        user_prompt: &str,
+        base64_png: Option<&str>,
+    ) -> Vec<Value> {
         let mut msgs = vec![json!({
             "role": "system",
-            "content": IMMUTABLE_LOCAL_SYSTEM_PREFIX
+            "content": system_prefix
         })];
         let keep_n = 8usize;
         let start = history.len().saturating_sub(keep_n);
@@ -190,9 +204,49 @@ impl LocalAIManager {
         message_index: usize,
         event_tx: Sender<ChatStreamEvent>,
     ) {
+        Self::stream_with_hybrid_fallback_with_system(
+            gemini_client,
+            routing_mode,
+            local_provider,
+            local_base_url,
+            local_model,
+            history,
+            user_prompt,
+            base64_png,
+            cloud_api_key,
+            cloud_model,
+            subject,
+            rag_context,
+            cache_key,
+            None,
+            message_index,
+            event_tx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_with_hybrid_fallback_with_system(
+        gemini_client: &GeminiChatClient,
+        routing_mode: AiRoutingMode,
+        local_provider: String,
+        local_base_url: String,
+        local_model: String,
+        history: Vec<(String, String)>,
+        user_prompt: String,
+        base64_png: Option<String>,
+        cloud_api_key: String,
+        cloud_model: String,
+        subject: SubjectAssistantMode,
+        rag_context: Option<String>,
+        cache_key: String,
+        custom_system_prompt: Option<String>,
+        message_index: usize,
+        event_tx: Sender<ChatStreamEvent>,
+    ) {
+        let raw_ocr_mode = custom_system_prompt.is_some();
         let has_local = !local_base_url.trim().is_empty() && !local_model.trim().is_empty();
         if routing_mode == AiRoutingMode::Cloud || (!has_local && routing_mode == AiRoutingMode::Hybrid) {
-            gemini_client.stream_completion_with_options(
+            gemini_client.stream_completion_with_custom_system(
                 cloud_api_key,
                 cloud_model,
                 subject,
@@ -201,6 +255,7 @@ impl LocalAIManager {
                 base64_png,
                 false,
                 cache_key,
+                custom_system_prompt,
                 message_index,
                 event_tx,
             );
@@ -217,7 +272,15 @@ impl LocalAIManager {
             return;
         }
 
-        let msgs = Self::build_sliding_messages(&history, &user_prompt, base64_png.as_deref());
+        let sys_prefix = custom_system_prompt
+            .as_deref()
+            .unwrap_or(IMMUTABLE_LOCAL_SYSTEM_PREFIX);
+        let msgs = Self::build_sliding_messages_with_system(
+            sys_prefix,
+            &history,
+            &user_prompt,
+            base64_png.as_deref(),
+        );
         let use_ollama = local_provider == "Ollama" && base64_png.is_none();
         let url = if use_ollama {
             format!("{}/api/chat", local_base_url.trim_end_matches('/'))
@@ -314,7 +377,11 @@ impl LocalAIManager {
                     };
                     if !delta.is_empty() {
                         tok_count += 1;
-                        let safe = sanitizer.feed(&delta);
+                        let safe = if raw_ocr_mode {
+                            delta
+                        } else {
+                            sanitizer.feed(&delta)
+                        };
                         if !safe.is_empty() {
                             accum_clean.push_str(&safe);
                             let _ = event_tx.send(ChatStreamEvent::TokenDelta {
@@ -325,13 +392,15 @@ impl LocalAIManager {
                     }
                 }
             }
-            let tail = sanitizer.flush();
-            if !tail.is_empty() {
-                accum_clean.push_str(&tail);
-                let _ = event_tx.send(ChatStreamEvent::TokenDelta {
-                    message_index,
-                    delta: tail,
-                });
+            if !raw_ocr_mode {
+                let tail = sanitizer.flush();
+                if !tail.is_empty() {
+                    accum_clean.push_str(&tail);
+                    let _ = event_tx.send(ChatStreamEvent::TokenDelta {
+                        message_index,
+                        delta: tail,
+                    });
+                }
             }
             let secs = t0.elapsed().as_secs_f32().max(0.05);
             let tps = tok_count as f32 / secs;
@@ -344,7 +413,7 @@ impl LocalAIManager {
                 status: ApiConnectionStatus::Connected,
                 message: format!("Local · {local_model} ({tps:.1} tok/s)"),
             });
-            if !cache_key.is_empty() && !accum_clean.trim().is_empty() {
+            if !raw_ocr_mode && !cache_key.is_empty() && !accum_clean.trim().is_empty() {
                 let _ = event_tx.send(ChatStreamEvent::CacheStore {
                     cache_key,
                     model_id: local_model,

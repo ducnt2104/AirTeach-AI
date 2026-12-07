@@ -269,15 +269,32 @@ def compute_cv_tracking_size(
     max_h: int = 480,
 ) -> Tuple[int, int]:
     """
-    Dynamic Resolution Scaling: bound CV tracking frames to `<= 640x480` (aspect-preserved)
+    Dynamic Resolution Scaling: preserve source aspect ratio (`fw / fh`) within the
+    preset's width/pixel budget (e.g., `640x480` 4:3 with `(320, 180)` -> `(320, 240)`),
     while Canvas/UI continues rendering crisp 1080p/Retina vectors.
     """
     if src_w <= 0 or src_h <= 0:
         return (640, 480)
-    if src_w <= max_w and src_h <= max_h:
-        return (src_w, src_h)
-    scale = min(float(max_w) / float(src_w), float(max_h) / float(src_h))
-    return (max(160, int(round(src_w * scale))), max(120, int(round(src_h * scale))))
+    mw = max(160, int(max_w))
+    mh = max(120, int(max_h))
+    if src_w <= mw and src_h <= mh:
+        return (int(src_w), int(src_h))
+    if src_w >= src_h:
+        tw = min(int(src_w), mw)
+        th = int(round(tw * (float(src_h) / float(src_w))))
+        cap_h = max(mh, mw)
+        if th > cap_h:
+            scale = float(cap_h) / float(src_h)
+            tw = int(round(src_w * scale))
+            th = cap_h
+    else:
+        cap_h = max(mh, mw)
+        scale = min(float(mw) / float(src_w), float(cap_h) / float(src_h))
+        tw = int(round(src_w * scale))
+        th = int(round(src_h * scale))
+    tw = max(160, tw - (tw % 2))
+    th = max(120, th - (th % 2))
+    return (tw, th)
 
 
 class DirtyCanvasBackingTracker:
