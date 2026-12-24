@@ -26,6 +26,8 @@ import numpy as np
 
 from cv_engine.rust_bridge import (
     catmull_rom_spline_fast,
+    compute_calligraphy_widths_fast,
+    process_smart_ink_fast,
     rdp_simplify_fast,
     resample_arc_length_fast,
     snap_geometric_shape_fast,
@@ -409,6 +411,51 @@ def normalize_handwriting_stroke(
             out.extend(smoothed[1:])
 
     return out if out else denoised
+
+
+def apply_smart_ink_4tier(
+    points: Sequence[Point2D],
+    base_thickness: float = 4.0,
+    *,
+    deadzone_px: float = 1.75,
+    rdp_epsilon: float = 1.05,
+    corner_angle_deg: float = 38.0,
+    subdivisions: int = 3,
+) -> Tuple[List[Point2D], List[float]]:
+    """
+    4-Tier Smart Ink Engine (Rust PyO3 accelerated with Python fallback):
+    1. Deadzone Micro-Jitter Filter (< 1.75px)
+    2. Corner-Preserving Ramer-Douglas-Peucker simplification
+    3. Centripetal Catmull-Rom Spline smoothing
+    4. Velocity-modulated Dynamic Calligraphy Stroke Widths
+    """
+    finite_pts = [
+        (float(p[0]), float(p[1]))
+        for p in points
+        if math.isfinite(float(p[0])) and math.isfinite(float(p[1]))
+    ]
+    if len(finite_pts) <= 2:
+        w = max(1.0, float(base_thickness))
+        return finite_pts, [w] * len(finite_pts)
+
+    rust_res = process_smart_ink_fast(
+        finite_pts,
+        base_thickness=float(base_thickness),
+        deadzone_px=float(deadzone_px),
+        rdp_epsilon=float(rdp_epsilon),
+        corner_angle_deg=float(corner_angle_deg),
+        subdivisions=int(subdivisions),
+    )
+    if rust_res is not None and len(rust_res[0]) >= 2:
+        return rust_res
+
+    norm_pts = normalize_handwriting_stroke(
+        finite_pts,
+        corner_angle_deg=corner_angle_deg,
+        resample_step_px=3.0,
+    )
+    widths = compute_calligraphy_widths_fast(norm_pts, base_thickness=float(base_thickness))
+    return norm_pts, widths
 
 
 def _pca_2d(pts: Sequence[Point2D]) -> Tuple[Point2D, float, float, Point2D]:

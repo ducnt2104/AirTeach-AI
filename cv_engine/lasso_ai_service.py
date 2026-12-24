@@ -36,6 +36,7 @@ class LassoQuickAction(str, Enum):
     WRITE_SOLUTION_TO_BOARD = "WRITE_SOLUTION_TO_BOARD"
     BEAUTIFY_LATEX = "BEAUTIFY_LATEX"
     EXPLAIN_QUICK = "EXPLAIN_QUICK"
+    GENERATE_QUIZ = "GENERATE_QUIZ"
 
 
 @dataclass
@@ -232,9 +233,17 @@ def build_lasso_prompt(
         )
     if action == LassoQuickAction.BEAUTIFY_LATEX:
         return (
-            "Hãy nhận diện chính xác duy nhất công thức toán học hoặc dòng chữ viết tay trong ảnh này. "
-            "Chỉ trả về đúng biểu thức LaTeX chuẩn (ví dụ: 2x + 1 = 3 hoặc \\frac{-b \\pm \\sqrt{\\Delta}}{2a}), "
-            "không giải thích thêm."
+            "Hãy nhận diện chính xác nội dung viết tay trong ảnh này: "
+            "nếu là công thức Toán/Lý/Hóa thì trả về đúng biểu thức LaTeX chuẩn (ví dụ: \\frac{-b \\pm \\sqrt{\\Delta}}{2a} hoặc H_2SO_4); "
+            "nếu là văn bản chữ viết tay thì chép lại thành văn bản Tiếng Việt có dấu gọn đẹp. "
+            "Chỉ trả về đúng nội dung nhận diện, không giải thích thêm."
+        )
+    if action == LassoQuickAction.GENERATE_QUIZ:
+        return (
+            "Dựa trên nội dung bài toán, biểu đồ hoặc đoạn văn trong ảnh vùng khoanh này, "
+            "hãy tạo nhanh đúng 3 câu hỏi trắc nghiệm củng cố kiến thức (mỗi câu 4 đáp án A, B, C, D) "
+            "kèm đáp án đúng và giải thích ngắn gọn bằng tiếng Việt (dùng LaTeX $...$ cho công thức)."
+            + free_hint
         )
     return (
         "Hãy phân tích chuyên sâu, có cấu trúc Markdown rõ ràng (khái niệm cốt lõi, công thức LaTeX $...$/$$...$$, "

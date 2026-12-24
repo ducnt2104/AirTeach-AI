@@ -175,6 +175,7 @@ for _cv_mod in (
     "cv_engine.gemini_client",
     "cv_engine.output_sanitizer",
     "cv_engine.rust_bridge",
+    "cv_engine.session_store",
 ):
     if importlib.util.find_spec(_cv_mod) is not None:
         hiddenimports.append(_cv_mod)

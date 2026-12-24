@@ -101,6 +101,7 @@ class CanvasObject:
     # Stroke / Shape attributes
     points: List[Point2D] = field(default_factory=list)
     raw_points: List[Point2D] = field(default_factory=list)
+    widths: List[float] = field(default_factory=list)
     color: str = "#00F5D4"
     fill_color: str = ""
     thickness: float = 4.0
@@ -156,6 +157,7 @@ class CanvasObject:
             locked=self.locked,
             points=pts_copy,
             raw_points=raw_copy,
+            widths=list(self.widths),
             color=self.color,
             fill_color=self.fill_color,
             thickness=self.thickness,
@@ -751,6 +753,19 @@ class SlideSceneGraph:
             return []
         self._ensure_spatial_index()
         cand_ids = self._spatial.query_rect(float(rx), float(ry), float(rw), float(rh))
+        if not cand_ids:
+            return []
+        return [self._obj_by_id[cid] for cid in cand_ids if cid in self._obj_by_id]
+
+    def query_eraser_candidates(self, cx: float, cy: float, radius: float) -> List[CanvasObject]:
+        """O(log N) Rust Quadtree AABB-circle query for instant Stroke & Region Eraser at 5,000+ strokes."""
+        if not self.objects:
+            return []
+        self._ensure_spatial_index()
+        if hasattr(self._spatial, "query_eraser_circle"):
+            cand_ids = self._spatial.query_eraser_circle(float(cx), float(cy), float(radius))
+        else:
+            cand_ids = self._spatial.query_point(float(cx), float(cy), float(radius))
         if not cand_ids:
             return []
         return [self._obj_by_id[cid] for cid in cand_ids if cid in self._obj_by_id]

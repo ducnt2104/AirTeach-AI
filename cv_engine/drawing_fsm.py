@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Deque, List, Optional, Tuple
 
+from cv_engine.rust_bridge import interpolate_bridge_points_fast
+
 
 class DrawingHudMode(str, Enum):
     HOVER = "HOVER"
@@ -47,7 +49,7 @@ PINCH_EXIT_THRESHOLD = 0.40
 PINCH_ENTER_MIN_FRAMES = 3
 TAIL_TRIM_MS = 105.0
 TAIL_TRIM_MAX_POINTS = 4
-DRAWING_GRACE_PERIOD_MS = 180.0
+DRAWING_GRACE_PERIOD_MS = 220.0
 MAX_JUMP_DISTANCE_PX = 260.0
 INTERP_STEP_PX = 10.0
 CANCEL_HOLD_MS = 150.0
@@ -74,6 +76,10 @@ def interpolate_bridge_points(
     dist = (dx * dx + dy * dy) ** 0.5
     if dist <= max_step_px:
         return [p_end]
+
+    rust_pts = interpolate_bridge_points_fast(p_before, p_start, p_end, max_step_px=max_step_px)
+    if rust_pts is not None:
+        return rust_pts
 
     steps = max(2, min(48, int(dist / max(2.0, max_step_px)) + 1))
     # Tangent at p_start estimated from (p_start - p_before) blended toward chord (p_end - p_start)
@@ -220,7 +226,7 @@ class ZeroStrayStrokeDrawingFsm:
         self.cancel_hold_ms = float(cancel_hold_ms)
         self.pen_lock_cooldown_ms = float(pen_lock_cooldown_ms)
         self.undo_cooldown_ms = float(undo_cooldown_ms)
-        self.grace_period_ms = max(120.0, min(200.0, float(grace_period_ms)))
+        self.grace_period_ms = max(120.0, min(260.0, float(grace_period_ms)))
         self.max_jump_distance = max(60.0, float(max_jump_distance))
         self.interp_step_px = max(3.0, float(interp_step_px))
         self.allow_index_point_draw = bool(allow_index_point_draw)

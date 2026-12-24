@@ -50,6 +50,8 @@ from cv_engine.rust_bridge import (
     make_kinematic_60hz_extrapolator,
     make_one_euro_1d,
     make_swipe_detector,
+    map_workspace_with_sensitivity_fast,
+    select_primary_teacher_hand_fast,
 )
 
 _LOGGER = get_app_logger("hand_gesture")
@@ -982,12 +984,15 @@ class KalmanVelocityPredictor2D:
             return (float(res[0]), float(res[1])) if res is not None else None
         if not self.initialized or self.last_t is None:
             return None
-        dt = max(0.0, min(0.12, t_val - self.last_t))
+        dt = max(0.0, min(0.06, t_val - self.last_t))
         self.last_t = t_val
-        self.x = max(0.0, min(1.0, self.x + self.vx * dt))
-        self.y = max(0.0, min(1.0, self.y + self.vy * dt))
-        self.vx *= damp
-        self.vy *= damp
+        step_x = max(-0.006, min(0.006, self.vx * dt * 0.35))
+        step_y = max(-0.006, min(0.006, self.vy * dt * 0.35))
+        self.x = max(0.0, min(1.0, self.x + step_x))
+        self.y = max(0.0, min(1.0, self.y + step_y))
+        eff_damp = max(0.0, min(0.75, damp))
+        self.vx *= eff_damp
+        self.vy *= eff_damp
         return (self.x, self.y)
 
 
@@ -1083,6 +1088,9 @@ class GestureFsmEngine:
         self.pose_vote_window: Deque[str] = deque(maxlen=self.voting_window_size)
         self.stabilized_pose_tag: Optional[str] = None
         self._raw_first_seen: Dict[str, float] = {}
+        self.pointer_sensitivity: float = 1.0
+        self.margin_min: float = 0.12
+        self.margin_max: float = 0.88
 
     def set_one_euro_min_cutoff(self, min_cutoff: float) -> None:
         val = float(min_cutoff)
@@ -1092,6 +1100,20 @@ class GestureFsmEngine:
         self.cursor_filter.fy.min_cutoff = val
         if self._rs_fsm is not None and hasattr(self._rs_fsm, "set_one_euro_min_cutoff"):
             self._rs_fsm.set_one_euro_min_cutoff(val)
+
+    def set_pointer_sensitivity(self, sensitivity: float) -> None:
+        val = max(0.6, min(1.5, float(sensitivity)))
+        self.pointer_sensitivity = val
+        if self._rs_fsm is not None and hasattr(self._rs_fsm, "set_sensitivity"):
+            self._rs_fsm.set_sensitivity(val)
+
+    def set_workspace_margin(self, margin_min: float, margin_max: float) -> None:
+        m_min = max(0.0, min(0.35, float(margin_min)))
+        m_max = max(min(0.98, m_min + 0.25), min(1.0, float(margin_max)))
+        self.margin_min = m_min
+        self.margin_max = m_max
+        if self._rs_fsm is not None and hasattr(self._rs_fsm, "set_workspace_margin"):
+            self._rs_fsm.set_workspace_margin(m_min, m_max)
 
     def _update_stabilized_pose(self, raw_pose_tag: str) -> str:
         tag = str(raw_pose_tag or "HOVER")
@@ -1214,7 +1236,23 @@ class GestureFsmEngine:
             self.last_smoothed_pinch_ratio = float(smoothed_pinch_ratio)
             palm_scale = float(info["palm_scale"])  # type: ignore[arg-type]
             raw_gesture = str(info["gesture"])
-            raw_cursor = info["cursor_norm"]  # type: ignore[assignment]
+            base_cursor = info["cursor_norm"]  # type: ignore[assignment]
+            if (
+                abs(self.pointer_sensitivity - 1.0) > 1e-4
+                or abs(self.margin_min - 0.12) > 1e-4
+                or abs(self.margin_max - 0.88) > 1e-4
+            ):
+                orig_x = 0.12 + float(base_cursor[0]) * 0.76
+                orig_y = 0.12 + float(base_cursor[1]) * 0.76
+                raw_cursor = map_workspace_with_sensitivity_fast(
+                    orig_x,
+                    orig_y,
+                    margin_min=self.margin_min,
+                    margin_max=self.margin_max,
+                    sensitivity=self.pointer_sensitivity,
+                )
+            else:
+                raw_cursor = base_cursor
 
             # Push into sliding window & elect majority vote
             self.vote_window.append(raw_gesture)
@@ -1962,6 +2000,24 @@ class HandGestureEngine:
                     raw_candidates.append((lm_coords, score, cat_name, stage2_used))
                 else:
                     self.last_rejected_by_teacher_lock += 1
+
+            # Primary Hand / Teacher Lock priority: when > 2 raw candidates appear (e.g. student hands
+            # raised in background), prioritize hands with largest area / closest to camera in active zone.
+            if len(raw_candidates) > self.num_hands:
+                scored_boxes = []
+                for lm_c, sc_c, _, _ in raw_candidates:
+                    xs_c = [float(p[0]) for p in lm_c]
+                    ys_c = [float(p[1]) for p in lm_c]
+                    scored_boxes.append((min(xs_c), min(ys_c), max(xs_c), max(ys_c), float(sc_c)))
+                ordered_cands: List[Tuple[List[List[float]], float, str, bool]] = []
+                rem_indices = list(range(len(raw_candidates)))
+                while rem_indices and len(ordered_cands) < self.num_hands:
+                    sub_boxes = [scored_boxes[i] for i in rem_indices]
+                    pick = select_primary_teacher_hand_fast(sub_boxes, zone=(0.04, 0.04, 0.96, 0.96))
+                    chosen_pos = pick if (pick is not None and 0 <= pick < len(rem_indices)) else 0
+                    chosen_idx = rem_indices.pop(chosen_pos)
+                    ordered_cands.append(raw_candidates[chosen_idx])
+                raw_candidates = ordered_cands
 
             new_roi_cache: List[List[float]] = []
             valid_hands: List[Tuple[str, Dict[str, object]]] = []

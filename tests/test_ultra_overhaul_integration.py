@@ -193,6 +193,24 @@ def test_enriched_live_gesture_hud_preserves_tokens_and_adds_lr_fps(qapp, monkey
         canvas = win.canvas
         canvas.resize(1000, 600)
 
+        # Default classroom mode hides raw FPS telemetry from the live gesture pill
+        upd_clean = canvas.apply_cv_fsm_packet({
+            "gesture": "TWO_FINGERS",
+            "pose_tag": "TWO_FINGERS",
+            "pinch_ratio": 0.78,
+            "cursor_norm": (0.25, 0.30),
+            "left_hand": None,
+            "right_hand": {"pose_tag": "TWO_FINGERS"},
+            "fps": 30.2,
+            "dual_hand": {"two_hand_mode": "SINGLE"},
+        })
+        assert upd_clean.hud_mode == DrawingHudMode.HOVER
+        assert "Con Trỏ" in canvas.live_gesture_hud_text
+        assert "FPS" not in canvas.live_gesture_hud_text
+
+        # Enabling Advanced Technical Diagnostics shows L/R hand glyphs + FPS telemetry
+        canvas.show_debug_telemetry = True
+
         # 1. Hover with right hand TWO_FINGERS + left hand None + 30 FPS
         upd_h = canvas.apply_cv_fsm_packet({
             "gesture": "TWO_FINGERS",

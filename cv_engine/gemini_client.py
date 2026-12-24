@@ -201,6 +201,9 @@ def save_ui_api_settings(
     ai_routing_mode: Optional[str] = None,
     active_gguf_path: Optional[str] = None,
     tour_completed: Optional[bool] = None,
+    pointer_sensitivity: Optional[float] = None,
+    auto_hide_toolbar: Optional[bool] = None,
+    board_bg_mode: Optional[str] = None,
 ) -> Dict[str, str]:
     settings_path.parent.mkdir(parents=True, exist_ok=True)
     data = load_ui_api_settings(settings_path)
@@ -234,6 +237,12 @@ def save_ui_api_settings(
             data.pop("active_gguf_path", None)
     if tour_completed is not None:
         data["tour_completed"] = "true" if tour_completed else "false"
+    if pointer_sensitivity is not None:
+        data["pointer_sensitivity"] = f"{max(0.6, min(1.5, float(pointer_sensitivity))):.2f}"
+    if auto_hide_toolbar is not None:
+        data["auto_hide_toolbar"] = "true" if auto_hide_toolbar else "false"
+    if board_bg_mode is not None:
+        data["board_bg_mode"] = str(board_bg_mode).strip().lower()
     settings_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return data
 

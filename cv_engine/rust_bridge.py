@@ -50,6 +50,118 @@ def make_one_euro_3d(min_cutoff: float = 2.4, beta: float = 6.5, d_cutoff: float
     return None
 
 
+def make_velocity_damped_tracker_2d(
+    min_cutoff: float = 1.8,
+    beta: float = 4.2,
+    d_cutoff: float = 1.0,
+    deadzone_norm: float = 0.0014,
+    slow_damp: float = 0.62,
+    fast_damp: float = 0.96,
+    fast_speed_norm: float = 0.65,
+    margin_min: float = 0.12,
+    margin_max: float = 0.88,
+    sensitivity: float = 1.0,
+):
+    if HAS_RUST_CORE and hasattr(_rs, "RustVelocityDampedTracker2D"):
+        return _rs.RustVelocityDampedTracker2D(
+            float(min_cutoff),
+            float(beta),
+            float(d_cutoff),
+            float(deadzone_norm),
+            float(slow_damp),
+            float(fast_damp),
+            float(fast_speed_norm),
+            float(margin_min),
+            float(margin_max),
+            float(sensitivity),
+        )
+    return None
+
+
+def map_workspace_with_sensitivity_fast(
+    x: float,
+    y: float,
+    margin_min: float = 0.12,
+    margin_max: float = 0.88,
+    sensitivity: float = 1.0,
+    center_x: float = 0.5,
+    center_y: float = 0.5,
+) -> Point2D:
+    if HAS_RUST_CORE and hasattr(_rs, "map_workspace_with_sensitivity_rs"):
+        rx, ry = _rs.map_workspace_with_sensitivity_rs(
+            float(x),
+            float(y),
+            float(margin_min),
+            float(margin_max),
+            float(sensitivity),
+            float(center_x),
+            float(center_y),
+        )
+        return (float(rx), float(ry))
+    m_min = max(0.0, min(0.40, float(margin_min)))
+    m_max = max(min(0.98, m_min + 0.20), min(1.0, float(margin_max)))
+    span = max(0.20, m_max - m_min)
+    sens = max(0.6, min(1.5, float(sensitivity)))
+    cx = max(0.2, min(0.8, float(center_x)))
+    cy = max(0.2, min(0.8, float(center_y)))
+    bx = (float(x) - m_min) / span
+    by = (float(y) - m_min) / span
+    return (max(0.0, min(1.0, cx + (bx - cx) * sens)), max(0.0, min(1.0, cy + (by - cy) * sens)))
+
+
+def select_primary_teacher_hand_fast(
+    hands: Sequence[Tuple[float, float, float, float, float]],
+    zone: Tuple[float, float, float, float] = (0.04, 0.04, 0.96, 0.96),
+) -> Optional[int]:
+    if not hands:
+        return None
+    if HAS_RUST_CORE and hasattr(_rs, "select_primary_teacher_hand_rs"):
+        payload = [(float(h[0]), float(h[1]), float(h[2]), float(h[3]), float(h[4])) for h in hands]
+        res = _rs.select_primary_teacher_hand_rs(payload, tuple(float(v) for v in zone))
+        return int(res) if res is not None else None
+    zx0, zy0, zx1, zy1 = zone
+    zcx, zcy = 0.5 * (zx0 + zx1), 0.5 * (zy0 + zy1)
+    best_idx: Optional[int] = None
+    best_score = -1e9
+    for idx, (x0, y0, x1, y1, conf) in enumerate(hands):
+        area = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+        if area <= 1e-6 or conf < 0.20:
+            continue
+        cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+        in_z = zx0 <= cx <= zx1 and zy0 <= cy <= zy1
+        zw = 1.0 if in_z else 0.42
+        prox = max(0.5, min(1.0, 1.0 - math.hypot(cx - zcx, cy - zcy) * 0.45))
+        score = math.sqrt(area) * 2.2 * zw * prox * max(0.3, min(1.0, conf))
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+    return best_idx
+
+
+def make_drawing_stroke_fsm(
+    pinch_enter: float = 0.42,
+    pinch_exit: float = 0.62,
+    pinch_enter_frames: int = 2,
+    grace_period_ms: float = 220.0,
+    tail_trim_ms: float = 100.0,
+    max_jump_px: float = 260.0,
+    interp_step_px: float = 10.0,
+    heavy_debounce_ms: float = 200.0,
+):
+    if HAS_RUST_CORE and hasattr(_rs, "RustDrawingStrokeFsm"):
+        return _rs.RustDrawingStrokeFsm(
+            float(pinch_enter),
+            float(pinch_exit),
+            int(pinch_enter_frames),
+            float(grace_period_ms),
+            float(tail_trim_ms),
+            float(max_jump_px),
+            float(interp_step_px),
+            float(heavy_debounce_ms),
+        )
+    return None
+
+
 def make_kinematic_60hz_extrapolator(
     min_cutoff: float = 8.0,
     beta: float = 6.5,
@@ -150,6 +262,137 @@ def catmull_rom_spline_fast(
         return None
     in_pts = [(float(p[0]), float(p[1])) for p in pts]
     return list(_rs.catmull_rom_spline_rs(in_pts, int(subdivisions), float(alpha)))
+
+
+def compute_calligraphy_widths_fast(
+    pts: Sequence[Point2D],
+    base_thickness: float = 4.0,
+    min_ratio: float = 0.72,
+    max_ratio: float = 1.18,
+) -> List[float]:
+    n = len(pts)
+    base = max(1.0, min(48.0, float(base_thickness)))
+    if n == 0:
+        return []
+    if n <= 2:
+        return [base] * n
+    if HAS_RUST_CORE and hasattr(_rs, "compute_calligraphy_widths_rs"):
+        in_pts = [(float(p[0]), float(p[1])) for p in pts]
+        return [float(w) for w in _rs.compute_calligraphy_widths_rs(in_pts, base, float(min_ratio), float(max_ratio))]
+    lo = max(1.0, base * max(0.45, min(1.0, float(min_ratio))))
+    hi = max(lo, base * max(1.0, min(1.55, float(max_ratio))))
+    segs = [math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) for i in range(n - 1)]
+    med = max(1.5, sorted(segs)[len(segs) // 2])
+    raw = []
+    for i in range(n):
+        step = segs[0] if i == 0 else (segs[-1] if i == n - 1 else 0.5 * (segs[i - 1] + segs[i]))
+        sf = max(0.0, min(1.0, step / (med * 1.9)))
+        w = hi - (hi - lo) * sf
+        if i == 0 or i == n - 1:
+            w = max(lo, w * 0.86)
+        raw.append(w)
+    fwd = list(raw)
+    for i in range(1, n):
+        fwd[i] = 0.65 * fwd[i - 1] + 0.35 * raw[i]
+    out = list(fwd)
+    for i in range(n - 2, -1, -1):
+        out[i] = 0.65 * out[i + 1] + 0.35 * fwd[i]
+    return out
+
+
+def process_smart_ink_fast(
+    pts: Sequence[Point2D],
+    base_thickness: float = 4.0,
+    deadzone_px: float = 1.75,
+    rdp_epsilon: float = 1.1,
+    corner_angle_deg: float = 38.0,
+    subdivisions: int = 3,
+) -> Optional[Tuple[List[Point2D], List[float]]]:
+    if not (HAS_RUST_CORE and hasattr(_rs, "process_smart_ink_rs")):
+        return None
+    in_pts = [(float(p[0]), float(p[1])) for p in pts]
+    out_pts, out_widths = _rs.process_smart_ink_rs(
+        in_pts,
+        float(base_thickness),
+        float(deadzone_px),
+        float(rdp_epsilon),
+        float(corner_angle_deg),
+        int(subdivisions),
+    )
+    return ([(float(p[0]), float(p[1])) for p in out_pts], [float(w) for w in out_widths])
+
+
+def interpolate_bridge_points_fast(
+    p_before: Optional[Point2D],
+    p_start: Point2D,
+    p_end: Point2D,
+    max_step_px: float = 10.0,
+) -> Optional[List[Point2D]]:
+    if not (HAS_RUST_CORE and hasattr(_rs, "interpolate_bridge_points_rs")):
+        return None
+    pb = (float(p_before[0]), float(p_before[1])) if p_before is not None else None
+    res = _rs.interpolate_bridge_points_rs(
+        pb,
+        (float(p_start[0]), float(p_start[1])),
+        (float(p_end[0]), float(p_end[1])),
+        float(max_step_px),
+    )
+    return [(float(p[0]), float(p[1])) for p in res]
+
+
+def auto_balance_classroom_frame_fast(
+    frame: np.ndarray,
+    *,
+    is_rgb: bool = False,
+) -> Optional[Tuple[np.ndarray, str, float, bool]]:
+    if not (HAS_RUST_CORE and hasattr(_rs, "auto_balance_classroom_frame_rs")) or frame is None or frame.size == 0:
+        return None
+    contig = np.ascontiguousarray(frame, dtype=np.uint8)
+    h, w = contig.shape[:2]
+    ch = 1 if contig.ndim == 2 else int(contig.shape[2])
+    raw_out, mode, gamma, enhanced = _rs.auto_balance_classroom_frame_rs(
+        contig.tobytes(), int(w), int(h), int(ch), bool(is_rgb)
+    )
+    if not enhanced:
+        return (frame, str(mode), float(gamma), False)
+    out_arr = np.frombuffer(raw_out, dtype=np.uint8).reshape(contig.shape).copy()
+    return (out_arr, str(mode), float(gamma), True)
+
+
+def make_rust_model_downloader():
+    if HAS_RUST_CORE and hasattr(_rs, "RustModelDownloader"):
+        return _rs.RustModelDownloader()
+    return None
+
+
+def build_mirror_urls_fast(raw_url: str) -> Optional[List[str]]:
+    if HAS_RUST_CORE and hasattr(_rs, "build_mirror_urls_rs"):
+        return [str(u) for u in _rs.build_mirror_urls_rs(str(raw_url))]
+    return None
+
+
+def check_free_disk_space_fast(dir_path: str) -> Optional[int]:
+    if HAS_RUST_CORE and hasattr(_rs, "check_free_disk_space_rs"):
+        try:
+            return int(_rs.check_free_disk_space_rs(str(dir_path)))
+        except Exception:
+            return None
+    return None
+
+
+def compute_sha256_file_fast(path: str) -> Optional[str]:
+    if HAS_RUST_CORE and hasattr(_rs, "compute_sha256_file_rs"):
+        try:
+            return str(_rs.compute_sha256_file_rs(str(path)))
+        except Exception:
+            return None
+    return None
+
+
+def verify_gguf_header_fast(path: str) -> Optional[bool]:
+    if HAS_RUST_CORE and hasattr(_rs, "verify_gguf_header_rs"):
+        return bool(_rs.verify_gguf_header_rs(str(path)))
+    return None
 
 
 def rdp_simplify_fast(pts: Sequence[Point2D], epsilon: float) -> Optional[List[Point2D]]:
@@ -622,6 +865,25 @@ class PythonSpatialIndex:
         hits = self._query_aabb(float(px) - tol, float(py) - tol, float(px) + tol, float(py) + tol)
         hits.sort(key=lambda item: (item[0], item[1]), reverse=True)
         return [item[2] for item in hits]
+
+    def query_eraser_circle(self, cx: float, cy: float, radius: float = 32.0) -> List[str]:
+        r = max(1.0, float(radius))
+        r_sq = r * r
+        cands = self._query_aabb(float(cx) - r, float(cy) - r, float(cx) + r, float(cy) + r)
+        kept: List[Tuple[int, int, str]] = []
+        for z, order, oid in cands:
+            rec = self._entries.get(oid)
+            if rec is None:
+                continue
+            ex0, ey0, ex1, ey1 = rec[0], rec[1], rec[2], rec[3]
+            nx = max(ex0, min(float(cx), ex1))
+            ny = max(ey0, min(float(cy), ey1))
+            dx = float(cx) - nx
+            dy = float(cy) - ny
+            if dx * dx + dy * dy <= r_sq:
+                kept.append((z, order, oid))
+        kept.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [item[2] for item in kept]
 
     def query_rect(self, rx: float, ry: float, rw: float, rh: float) -> List[str]:
         qx0 = min(float(rx), float(rx) + float(rw))

@@ -415,7 +415,7 @@ def test_main_security_brand_svg_and_clean_whiteboard() -> None:
     assert canvas.smart_shape_enabled is True
     assert len(canvas.slides) == 1
     assert canvas.slides[0].get("is_tutorial") is True
-    assert "DNT - Victer" in canvas.slides[0]["title"]
+    assert "AirTeach AI" in canvas.slides[0]["title"]
 
     canvas.dismiss_tutorial_slides()
     assert len(canvas.slides) == 0

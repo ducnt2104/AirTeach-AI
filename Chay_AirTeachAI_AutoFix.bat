@@ -2,10 +2,10 @@
 setlocal EnableExtensions EnableDelayedExpansion
 chcp 65001 >nul
 cd /d "%~dp0"
-title AirTeach AI — Khoi chay Tu dong Sua loi May Thi
+title AirTeach AI — Trinh Khoi Chay An Toan
 
 echo ============================================================================
-echo   AIRTEACH AI — TRINH KHOI CHAY AN TOAN CHO MAY THI KHKT (AUTO-FIX)
+echo   AIRTEACH AI — TRINH KHOI CHAY AN TOAN & TU DONG KIEM TRA MOI TRUONG
 echo ============================================================================
 echo.
 

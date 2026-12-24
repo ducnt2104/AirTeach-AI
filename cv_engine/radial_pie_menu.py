@@ -76,7 +76,7 @@ PIE_SUB_ACTIONS: Dict[str, Tuple[PieSubItemSpec, ...]] = {
         PieSubItemSpec("COLOR:#FEE440", "Vàng", "Mực Vàng Nổi Bật", "●", "#FEE440"),
         PieSubItemSpec("COLOR:#F43F5E", "Đỏ", "Mực Đỏ Chấm Bài", "●", "#F43F5E"),
         PieSubItemSpec("HIGHLIGHTER", "Dạ Quang", "Bút Dạ Quang (Highlighter)", "🖍", "#FACC15"),
-        PieSubItemSpec("TOGGLE_SMART_SHAPE", "Nắn Hình", "Bật / Tắt Nắn Hình Thông Minh", "◇", "#10B981"),
+        PieSubItemSpec("LASER", "Laser", "Con Trỏ Laser Tự Tan (1.5s)", "◉", "#F43F5E"),
     ),
     "SHAPES": (
         PieSubItemSpec("SHAPE:rect", "Chữ Nhật", "Hình Chữ Nhật", "▭", "#38BDF8"),

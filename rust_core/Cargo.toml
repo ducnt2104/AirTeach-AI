@@ -5,7 +5,7 @@ name = "airteach_core_rs"
 version = "2.0.0"
 edition = "2021"
 authors = ["AirTeach AI Engineering Team"]
-description = "Optional Rust PyO3 acceleration kernel for AirTeach AI with Python fallback"
+description = "High-performance Rust PyO3 core kernel for AirTeach AI (60FPS filters, gesture FSM, Smart Ink, Quadtree spatial index, image prep, and resumable downloader)"
 
 [lib]
 name = "airteach_core_rs"
@@ -13,6 +13,10 @@ crate-type = ["cdylib"]
 
 [dependencies]
 pyo3 = { version = "0.23", features = ["extension-module", "abi3-py311", "generate-import-lib"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+sha2 = "0.10"
+hex = "0.4"
+url = "2.5"
 
 [profile.release]
 opt-level = 3

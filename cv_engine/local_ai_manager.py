@@ -271,8 +271,36 @@ class LocalAIManager:
         self.active_model: str = self.preferred_local_model
         self.active_gguf_path: str = ""
         self._gguf_backend: Any = None
+        self._llama_sidecar: Any = None
         self.last_tokens_per_sec: float = 0.0
         self._lock = threading.Lock()
+
+    def has_local_target(self) -> bool:
+        """Return True when either a local `.gguf` model or a discovered local server/model is configured."""
+        with self._lock:
+            if self.active_gguf_path and Path(self.active_gguf_path).exists():
+                return True
+            return bool(self.active_base_url and self.active_model)
+
+    def shutdown(self) -> None:
+        """Stop any isolated Local AI sidecar process and unload in-process GGUF memory cleanly."""
+        if self._llama_sidecar is not None:
+            try:
+                self._llama_sidecar.stop()
+            except Exception as exc:
+                _LOGGER.debug("LocalAIManager sidecar stop note: %s", exc)
+        if self._gguf_backend is not None:
+            try:
+                self._gguf_backend.unload()
+            except Exception as exc:
+                _LOGGER.debug("LocalAIManager GGUF unload note: %s", exc)
+
+    def _ensure_llama_sidecar(self) -> Any:
+        if self._llama_sidecar is None:
+            from cv_engine.gguf_model_manager import LlamaServerSidecar
+
+            self._llama_sidecar = LlamaServerSidecar()
+        return self._llama_sidecar
 
     def set_gguf_model(self, gguf_path: str) -> None:
         """Configure or clear a local `.gguf` file path for 100% offline in-process inference."""
@@ -588,6 +616,41 @@ class LocalAIManager:
                 and (self.active_provider == "GGUF (In-Process)" or not active_local_ready)
             )
             if gguf_selected and not structured_json:
+                # 1. Prefer isolated `llama-server` child-process sidecar when binary exists
+                #    so a model OOM/crash never affects the teaching board UI.
+                sidecar = self._ensure_llama_sidecar()
+                if sidecar.find_binary():
+                    ok_sc, sc_url, err_sc = sidecar.ensure_started(gguf_file)
+                    if ok_sc and sc_url:
+                        msgs_sc = build_sliding_window_messages(
+                            system_prompt=system_prompt,
+                            history=history,
+                            user_prompt=prompt,
+                            image_b64=None,
+                        )
+                        sc_res = self._stream_local_completion(
+                            base_url=sc_url,
+                            provider="llama-server",
+                            model_id=gguf_file.name,
+                            messages=msgs_sc,
+                            has_image=False,
+                            on_token=on_token,
+                        )
+                        if sc_res.ok:
+                            if use_cache:
+                                self.cache.put(cache_key, gguf_file.name, sc_res.text)
+                            return sc_res
+                    elif self.routing_mode == AiRoutingMode.LOCAL and not self._ensure_gguf_backend().is_available():
+                        return LocalAiRunResult(
+                            ok=False,
+                            text="",
+                            sanitized_text="",
+                            engine_used="Local-Sidecar",
+                            model_used=gguf_file.name,
+                            error_message_vi=err_sc,
+                        )
+
+                # 2. Fall back to in-process `llama-cpp-python` on dedicated worker thread
                 backend = self._ensure_gguf_backend()
                 if backend.is_available():
                     t_gguf0 = time.perf_counter()

@@ -14,11 +14,15 @@ Provides:
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import importlib.util
 import json
 import os
 import shutil
+import socket
+import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -34,6 +38,7 @@ from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (
     QButtonGroup,
     QDialog,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -48,6 +53,13 @@ from PySide6.QtWidgets import (
 )
 
 from cv_engine.app_paths import get_app_logger
+from cv_engine.rust_bridge import (
+    build_mirror_urls_fast,
+    check_free_disk_space_fast,
+    compute_sha256_file_fast,
+    make_rust_model_downloader,
+    verify_gguf_header_fast,
+)
 
 _LOGGER = get_app_logger("gguf_model_manager")
 
@@ -73,6 +85,7 @@ class GgufModelSpec:
     filename: str
     sha256: str = ""
     recommended: bool = False
+    tier: str = ""  # "Nhẹ" | "Cân bằng" | "Chuyên sâu" | ""
 
 
 CURATED_GGUF_CATALOG: Tuple[GgufModelSpec, ...] = (
@@ -83,13 +96,14 @@ CURATED_GGUF_CATALOG: Tuple[GgufModelSpec, ...] = (
         quantization="Q4_K_M",
         size_bytes=1117320736,
         size_label="1.04 GB",
-        ram_requirement="RAM ≥ 4 GB",
-        languages="Tiếng Việt tốt • Đa ngôn ngữ • Toán & Khoa học",
-        description="Cân bằng tốc độ và chất lượng giải bài tiếng Việt trên CPU phổ thông.",
+        ram_requirement="RAM ≥ 4 GB (Nhẹ)",
+        languages="Tiếng Việt tốt • Phản hồi nhanh • Máy cấu hình thấp",
+        description="Mức Nhẹ: chạy mượt trên laptop 4–8 GB RAM không cần GPU rời.",
         download_url="https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
         repo_url="https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF",
         filename="qwen2.5-1.5b-instruct-q4_k_m.gguf",
         recommended=True,
+        tier="Nhẹ",
     ),
     GgufModelSpec(
         model_id="qwen2.5-3b-instruct-q4_k_m",
@@ -98,13 +112,30 @@ CURATED_GGUF_CATALOG: Tuple[GgufModelSpec, ...] = (
         quantization="Q4_K_M",
         size_bytes=2104932768,
         size_label="1.96 GB",
-        ram_requirement="RAM ≥ 6 GB",
-        languages="Tiếng Việt rất tốt • Lập luận sâu • LaTeX",
-        description="Suy luận sư phạm chi tiết, trình bày bảng và công thức toán chính xác cao.",
+        ram_requirement="RAM ≥ 8 GB (Cân bằng)",
+        languages="Tiếng Việt rất tốt • Lập luận sư phạm • Toán & LaTeX",
+        description="Mức Cân bằng: mặc định khuyến nghị cho máy 8GB+ RAM, giải bài chi tiết và chính xác.",
         download_url="https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf",
         repo_url="https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF",
         filename="qwen2.5-3b-instruct-q4_k_m.gguf",
         recommended=True,
+        tier="Cân bằng",
+    ),
+    GgufModelSpec(
+        model_id="qwen2.5-7b-instruct-q4_k_m",
+        name="Qwen 2.5 7B Instruct (Q4_K_M)",
+        provider="HuggingFace • Alibaba Qwen",
+        quantization="Q4_K_M",
+        size_bytes=4683073952,
+        size_label="4.36 GB",
+        ram_requirement="RAM ≥ 16 GB (Chuyên sâu)",
+        languages="Tiếng Việt xuất sắc • Giải Toán–Lý–Hóa chuyên sâu",
+        description="Mức Chuyên sâu: độ chính xác cao nhất cho máy 16GB+ RAM hoặc có GPU CUDA/Vulkan.",
+        download_url="https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF/resolve/main/qwen2.5-7b-instruct-q4_k_m.gguf",
+        repo_url="https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF",
+        filename="qwen2.5-7b-instruct-q4_k_m.gguf",
+        recommended=True,
+        tier="Chuyên sâu",
     ),
     GgufModelSpec(
         model_id="qwen2.5-0.5b-instruct-q4_k_m",
@@ -115,11 +146,12 @@ CURATED_GGUF_CATALOG: Tuple[GgufModelSpec, ...] = (
         size_label="469 MB",
         ram_requirement="RAM ≥ 2 GB",
         languages="Tiếng Việt cơ bản • Siêu nhẹ",
-        description="Phù hợp máy cấu hình thấp hoặc Demo nhanh hoàn toàn offline.",
+        description="Phù hợp máy tính cấu hình rất thấp cần hoạt động hoàn toàn ngoại tuyến.",
         download_url="https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
         repo_url="https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF",
         filename="qwen2.5-0.5b-instruct-q4_k_m.gguf",
         recommended=False,
+        tier="Siêu nhẹ",
     ),
     GgufModelSpec(
         model_id="gemma-2-2b-it-q4_k_m",
@@ -239,7 +271,10 @@ def infer_filename_from_url(url: str, fallback: str = "custom_model.gguf") -> st
 
 
 def compute_file_sha256(path: Path, chunk_size: int = 1048576) -> str:
-    """Stream SHA-256 digest of a file without loading it all into RAM."""
+    """Stream SHA-256 digest of a file (GIL-free Rust fast-path with Python fallback)."""
+    rust_sha = compute_sha256_file_fast(str(path))
+    if rust_sha:
+        return rust_sha.lower()
     h = hashlib.sha256()
     with open(path, "rb") as f:
         while True:
@@ -252,11 +287,170 @@ def compute_file_sha256(path: Path, chunk_size: int = 1048576) -> str:
 
 def verify_gguf_magic(path: Path) -> bool:
     """Check whether `path` starts with the standard 4-byte `GGUF` magic header."""
+    rust_ok = verify_gguf_header_fast(str(path))
+    if rust_ok is not None:
+        return rust_ok
     try:
         with open(path, "rb") as f:
             return f.read(4) == _GGUF_MAGIC
     except Exception:
         return False
+
+
+def build_mirror_download_urls(raw_url: str) -> List[str]:
+    """Return ordered list of direct download URLs with `hf-mirror.com` fallback for VN networks."""
+    rust_urls = build_mirror_urls_fast(raw_url)
+    if rust_urls:
+        return rust_urls
+    norm = normalize_model_download_url(raw_url)
+    urls = [norm]
+    parsed = urllib.parse.urlparse(norm)
+    host = parsed.netloc.lower()
+    if host in ("huggingface.co", "www.huggingface.co"):
+        mirror = urllib.parse.urlunparse(parsed._replace(netloc="hf-mirror.com"))
+        if mirror != norm:
+            urls.append(mirror)
+    return urls
+
+
+def get_free_disk_bytes(path: Path) -> int:
+    rust_free = check_free_disk_space_fast(str(path))
+    if rust_free is not None:
+        return rust_free
+    try:
+        return int(shutil.disk_usage(str(path)).free)
+    except Exception:
+        return 0
+
+
+def detect_system_hardware() -> Dict[str, Any]:
+    """
+    Scan local RAM (total & free), CPU cores, and GPU acceleration (CUDA / Vulkan / DirectML)
+    to recommend the best Local AI GGUF model tier automatically.
+    """
+    total_ram_gb = 8.0
+    free_ram_gb = 4.0
+    if sys.platform == "win32":
+        try:
+            class _MemStatEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemStatEx()
+            stat.dwLength = ctypes.sizeof(_MemStatEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                total_ram_gb = stat.ullTotalPhys / (1024.0 ** 3)
+                free_ram_gb = stat.ullAvailPhys / (1024.0 ** 3)
+        except Exception:
+            pass
+    else:
+        try:
+            meminfo: Dict[str, int] = {}
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    parts = v.strip().split()
+                    if parts and parts[0].isdigit():
+                        meminfo[k.strip()] = int(parts[0])
+            if "MemTotal" in meminfo:
+                total_ram_gb = meminfo["MemTotal"] / (1024.0 * 1024.0)
+            if "MemAvailable" in meminfo:
+                free_ram_gb = meminfo["MemAvailable"] / (1024.0 * 1024.0)
+        except Exception:
+            pass
+
+    cpu_cores = max(2, int(os.cpu_count() or 4))
+    gpus: List[str] = []
+    if shutil.which("nvidia-smi"):
+        gpus.append("CUDA")
+    if shutil.which("vulkaninfo"):
+        gpus.append("Vulkan")
+    try:
+        if importlib.util.find_spec("onnxruntime") is not None:
+            import onnxruntime as _ort  # type: ignore
+
+            provs = list(_ort.get_available_providers())
+            if "CUDAExecutionProvider" in provs and "CUDA" not in gpus:
+                gpus.append("CUDA")
+            if "DmlExecutionProvider" in provs and "DirectML" not in gpus:
+                gpus.append("DirectML")
+    except Exception:
+        pass
+
+    has_gpu = bool(gpus)
+    if total_ram_gb >= 15.0 and (has_gpu or (cpu_cores >= 8 and free_ram_gb >= 6.5)):
+        rec_id = "qwen2.5-7b-instruct-q4_k_m"
+        rec_tier = "Chuyên sâu (7B)"
+    elif total_ram_gb >= 7.5 and free_ram_gb >= 2.8:
+        rec_id = "qwen2.5-3b-instruct-q4_k_m"
+        rec_tier = "Cân bằng (3B)"
+    else:
+        rec_id = "qwen2.5-1.5b-instruct-q4_k_m"
+        rec_tier = "Nhẹ (1.5B)"
+
+    gpu_label = " / ".join(gpus) if gpus else "CPU"
+    free_disk_gb = get_free_disk_bytes(get_models_storage_dir()) / (1024.0 ** 3)
+    return {
+        "total_ram_gb": round(total_ram_gb, 1),
+        "free_ram_gb": round(free_ram_gb, 1),
+        "cpu_cores": cpu_cores,
+        "gpu_backends": gpus,
+        "gpu_label": gpu_label,
+        "free_disk_gb": round(free_disk_gb, 1),
+        "recommended_model_id": rec_id,
+        "recommended_tier": rec_tier,
+        "summary_vi": (
+            f"Phần cứng: RAM {free_ram_gb:.1f}/{total_ram_gb:.1f} GB trống • "
+            f"{cpu_cores} luồng CPU • Tăng tốc: {gpu_label} • Ổ đĩa trống: {free_disk_gb:.1f} GB"
+        ),
+    }
+
+
+def import_local_gguf_file(src_path: Path | str, dest_dir: Optional[Path] = None, copy_into_store: bool = True) -> Tuple[Path, str]:
+    """
+    Validate and import a local `.gguf` file from disk for 100% offline classrooms:
+    checks file existence, 4-byte `GGUF` magic header, free disk space, and computes SHA-256.
+    """
+    src = Path(src_path).expanduser().resolve()
+    if not src.exists() or not src.is_file():
+        raise FileNotFoundError(f"Không tìm thấy file model: {src}")
+    if src.suffix.lower() != ".gguf":
+        raise ValueError("Chỉ hỗ trợ nhập file định dạng .gguf.")
+    if not verify_gguf_magic(src):
+        raise ValueError(f"File '{src.name}' không có header GGUF hợp lệ (file hỏng hoặc sai định dạng).")
+
+    target_dir = Path(dest_dir) if dest_dir else get_models_storage_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_path = target_dir / src.name
+
+    if copy_into_store and src != target_path.resolve():
+        need = src.stat().st_size + 64 * 1024 * 1024
+        avail = get_free_disk_bytes(target_dir)
+        if avail > 0 and avail < need:
+            raise IOError(
+                f"Ổ đĩa lưu model không đủ dung lượng trống (cần {need / (1024**3):.2f} GB, còn {avail / (1024**3):.2f} GB)."
+            )
+        tmp_dst = target_dir / f"{src.name}.import_tmp"
+        shutil.copy2(str(src), str(tmp_dst))
+        os.replace(tmp_dst, target_path)
+    else:
+        target_path = src
+
+    sha_hex = compute_file_sha256(target_path)
+    try:
+        Path(f"{target_path}.sha256").write_text(f"{sha_hex}  {target_path.name}\n", encoding="utf-8")
+    except OSError:
+        pass
+    return target_path, sha_hex
 
 
 @dataclass
@@ -342,10 +536,29 @@ class DownloadProgress:
     speed_mb_s: float
     resumed: bool
     status: str
+    eta_sec: float = 0.0
+    mirror_used: str = ""
 
 
 class ResumableModelDownloader:
-    """Resumable HTTP Range downloader with live throughput and SHA-256 verification."""
+    """
+    Production Resumable Model Downloader:
+    - Uses GIL-free native Rust `RustModelDownloader` (`airteach_core_rs::downloader`) when available
+      (HTTP Redirects, HTTP Range `.part` Resume, Exponential Backoff Retry, automatic
+      HuggingFace -> `hf-mirror.com` mirror failover, pre-download disk-space check, GGUF magic + SHA-256).
+    - Graceful pure-Python resumable fallback with identical mirror & verification semantics.
+    """
+
+    def __init__(self) -> None:
+        self._rust_dl: Any = make_rust_model_downloader()
+
+    def request_pause(self) -> None:
+        if self._rust_dl is not None:
+            self._rust_dl.request_pause()
+
+    def request_cancel(self) -> None:
+        if self._rust_dl is not None:
+            self._rust_dl.request_cancel()
 
     def download(
         self,
@@ -358,15 +571,77 @@ class ResumableModelDownloader:
         chunk_size: int = 262144,
         progress_cb: Optional[Callable[[DownloadProgress], None]] = None,
         cancel_event: Optional[threading.Event] = None,
+        expected_min_bytes: int = 0,
+        max_retries: int = 3,
     ) -> Tuple[Path, str]:
-        """Download `url` into `dest_dir / filename` with `.part` resume and SHA-256 check."""
+        """Download `url` into `dest_dir / filename` with `.part` resume, mirror failover & SHA-256 check."""
         resolved_url = normalize_model_download_url(url)
         target_dir = Path(dest_dir) if dest_dir else get_models_storage_dir()
         target_dir.mkdir(parents=True, exist_ok=True)
         resolved_name = filename or infer_filename_from_url(resolved_url)
+
+        # Native Rust GIL-free downloader path
+        if self._rust_dl is not None:
+            watcher_stop = threading.Event()
+            if cancel_event is not None:
+                def _watch_cancel() -> None:
+                    while not watcher_stop.is_set():
+                        if cancel_event.is_set():
+                            self._rust_dl.request_pause()
+                            return
+                        watcher_stop.wait(0.05)
+
+                threading.Thread(target=_watch_cancel, daemon=True, name="airteach-dl-cancel-watch").start()
+
+            def _rust_prog(
+                downloaded_b: int,
+                total_b: int,
+                pct: float,
+                speed: float,
+                eta: float,
+                resumed: bool,
+                mirror: str,
+                status_txt: str,
+            ) -> None:
+                if progress_cb is not None:
+                    progress_cb(
+                        DownloadProgress(
+                            filename=resolved_name,
+                            downloaded_bytes=int(downloaded_b),
+                            total_bytes=int(total_b),
+                            percent=float(pct),
+                            speed_mb_s=float(speed),
+                            resumed=bool(resumed),
+                            status=str(status_txt),
+                            eta_sec=float(eta),
+                            mirror_used=str(mirror),
+                        )
+                    )
+
+            try:
+                final_str, sha_hex, _tot, _resumed, _mirror = self._rust_dl.download_file(
+                    resolved_url,
+                    str(target_dir),
+                    resolved_name,
+                    str(expected_sha256 or ""),
+                    int(max(0, expected_min_bytes)),
+                    bool(verify_gguf),
+                    int(max(1, max_retries)),
+                    1000,
+                    int(max(10, round(timeout_sec))),
+                    _rust_prog if progress_cb is not None else None,
+                )
+                return Path(final_str), str(sha_hex).lower()
+            except RuntimeError as exc:
+                msg = str(exc)
+                if msg.startswith("PAUSED:") or msg.startswith("CANCELLED:"):
+                    raise InterruptedError(msg.split(":", 1)[-1].strip()) from exc
+                raise
+            finally:
+                watcher_stop.set()
+
         final_path = target_dir / resolved_name
         part_path = target_dir / f"{resolved_name}.part"
-
         expected = (expected_sha256 or "").strip().lower()
         existing_bytes = part_path.stat().st_size if part_path.exists() else 0
 
@@ -384,86 +659,124 @@ class ResumableModelDownloader:
                             speed_mb_s=0.0,
                             resumed=False,
                             status="Đã có sẵn và xác thực SHA-256 thành công.",
+                            eta_sec=0.0,
+                            mirror_used="local-cache",
                         )
                     )
                 return final_path, actual_existing
 
-        headers = {"User-Agent": _USER_AGENT}
-        if existing_bytes > 0:
-            headers["Range"] = f"bytes={existing_bytes}-"
+        if expected_min_bytes > existing_bytes:
+            need = (expected_min_bytes - existing_bytes) + 64 * 1024 * 1024
+            avail = get_free_disk_bytes(target_dir)
+            if avail > 0 and avail < need:
+                raise IOError(
+                    f"Không đủ dung lượng ổ đĩa trống (cần ~{need / (1024**3):.2f} GB, còn {avail / (1024**3):.2f} GB)."
+                )
 
-        req = urllib.request.Request(resolved_url, headers=headers, method="GET")
+        candidate_urls = build_mirror_download_urls(resolved_url)
+        last_exc: Optional[Exception] = None
+        completed = False
         resumed = False
         total_bytes = 0
+        downloaded = 0
+        used_mirror = ""
 
-        try:
-            resp = urllib.request.urlopen(req, timeout=timeout_sec)
-        except urllib.error.HTTPError as exc:
-            if exc.code == 416 and existing_bytes > 0:
-                # Local .part file already matches or exceeds remote size -> retry from 0
-                existing_bytes = 0
-                req = urllib.request.Request(resolved_url, headers={"User-Agent": _USER_AGENT}, method="GET")
-                resp = urllib.request.urlopen(req, timeout=timeout_sec)
-            else:
-                raise
+        for cand_url in candidate_urls:
+            used_mirror = urllib.parse.urlparse(cand_url).netloc or "server"
+            for attempt in range(max(1, int(max_retries))):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Tải model đã tạm dừng bởi người dùng.")
+                if attempt > 0:
+                    time.sleep(min(8.0, float(1 << attempt)))
+                existing_bytes = part_path.stat().st_size if part_path.exists() else 0
+                headers = {"User-Agent": _USER_AGENT}
+                if existing_bytes > 0:
+                    headers["Range"] = f"bytes={existing_bytes}-"
+                req = urllib.request.Request(cand_url, headers=headers, method="GET")
+                try:
+                    try:
+                        resp = urllib.request.urlopen(req, timeout=timeout_sec)
+                    except urllib.error.HTTPError as exc:
+                        if exc.code == 416 and existing_bytes > 0:
+                            existing_bytes = 0
+                            req = urllib.request.Request(cand_url, headers={"User-Agent": _USER_AGENT}, method="GET")
+                            resp = urllib.request.urlopen(req, timeout=timeout_sec)
+                        else:
+                            raise
 
-        with resp:
-            status_code = getattr(resp, "status", None) or resp.getcode()
-            content_range = resp.headers.get("Content-Range", "")
-            content_length_raw = resp.headers.get("Content-Length", "")
-            content_length = int(content_length_raw) if content_length_raw.isdigit() else 0
+                    with resp:
+                        status_code = getattr(resp, "status", None) or resp.getcode()
+                        content_range = resp.headers.get("Content-Range", "")
+                        content_length_raw = resp.headers.get("Content-Length", "")
+                        content_length = int(content_length_raw) if content_length_raw.isdigit() else 0
 
-            if status_code == 206 and existing_bytes > 0:
-                resumed = True
-                if "/" in content_range:
-                    total_part = content_range.rsplit("/", 1)[-1].strip()
-                    if total_part.isdigit():
-                        total_bytes = int(total_part)
-                if total_bytes <= 0 and content_length > 0:
-                    total_bytes = existing_bytes + content_length
-                file_mode = "ab"
-                downloaded = existing_bytes
-            else:
-                resumed = False
-                total_bytes = content_length
-                file_mode = "wb"
-                downloaded = 0
+                        if status_code == 206 and existing_bytes > 0:
+                            resumed = True
+                            total_bytes = 0
+                            if "/" in content_range:
+                                total_part = content_range.rsplit("/", 1)[-1].strip()
+                                if total_part.isdigit():
+                                    total_bytes = int(total_part)
+                            if total_bytes <= 0 and content_length > 0:
+                                total_bytes = existing_bytes + content_length
+                            file_mode = "ab"
+                            downloaded = existing_bytes
+                        else:
+                            resumed = False
+                            total_bytes = content_length
+                            file_mode = "wb"
+                            downloaded = 0
 
-            start_t = time.perf_counter()
-            session_bytes = 0
-            last_emit_t = 0.0
+                        start_t = time.perf_counter()
+                        session_bytes = 0
+                        last_emit_t = 0.0
 
-            with open(part_path, file_mode) as out_f:
-                while True:
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise InterruptedError("Tải model đã tạm dừng bởi người dùng.")
-                    chunk = resp.read(chunk_size)
-                    if not chunk:
-                        break
-                    out_f.write(chunk)
-                    downloaded += len(chunk)
-                    session_bytes += len(chunk)
+                        with open(part_path, file_mode) as out_f:
+                            while True:
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise InterruptedError("Tải model đã tạm dừng bởi người dùng.")
+                                chunk = resp.read(chunk_size)
+                                if not chunk:
+                                    break
+                                out_f.write(chunk)
+                                downloaded += len(chunk)
+                                session_bytes += len(chunk)
 
-                    now = time.perf_counter()
-                    if progress_cb and (now - last_emit_t >= 0.08 or (total_bytes > 0 and downloaded >= total_bytes)):
-                        elapsed = max(0.001, now - start_t)
-                        speed_mb_s = (session_bytes / (1024.0 * 1024.0)) / elapsed
-                        pct = min(100.0, (downloaded * 100.0 / total_bytes)) if total_bytes > 0 else 0.0
-                        progress_cb(
-                            DownloadProgress(
-                                filename=resolved_name,
-                                downloaded_bytes=downloaded,
-                                total_bytes=total_bytes,
-                                percent=pct,
-                                speed_mb_s=speed_mb_s,
-                                resumed=resumed,
-                                status="Đang tải tiếp (Resume)..." if resumed else "Đang tải từ HuggingFace / GitHub...",
-                            )
-                        )
-                        last_emit_t = now
+                                now = time.perf_counter()
+                                if progress_cb and (now - last_emit_t >= 0.08 or (total_bytes > 0 and downloaded >= total_bytes)):
+                                    elapsed = max(0.001, now - start_t)
+                                    bps = session_bytes / elapsed
+                                    speed_mb_s = bps / (1024.0 * 1024.0)
+                                    pct = min(100.0, (downloaded * 100.0 / total_bytes)) if total_bytes > 0 else 0.0
+                                    eta = ((total_bytes - downloaded) / bps) if (total_bytes > downloaded and bps > 1.0) else 0.0
+                                    progress_cb(
+                                        DownloadProgress(
+                                            filename=resolved_name,
+                                            downloaded_bytes=downloaded,
+                                            total_bytes=total_bytes,
+                                            percent=pct,
+                                            speed_mb_s=speed_mb_s,
+                                            resumed=resumed,
+                                            status=f"Đang tải tiếp từ {used_mirror}..." if resumed else f"Đang tải từ {used_mirror}...",
+                                            eta_sec=eta,
+                                            mirror_used=used_mirror,
+                                        )
+                                    )
+                                    last_emit_t = now
+                    if total_bytes > 0 and downloaded != total_bytes:
+                        raise IOError(f"Tải file chưa đủ dung lượng ({downloaded} / {total_bytes} bytes).")
+                    completed = True
+                    break
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    last_exc = exc
+                    continue
+            if completed:
+                break
 
-        if total_bytes > 0 and downloaded != total_bytes:
-            raise IOError(f"Tải file chưa đủ dung lượng ({downloaded} / {total_bytes} bytes). Hãy nhấn Tải lại để tiếp tục.")
+        if not completed:
+            raise IOError(f"Tải file thất bại sau khi thử nguồn chính và mirror dự phòng: {last_exc}")
 
         if verify_gguf and not verify_gguf_magic(part_path):
             part_path.unlink(missing_ok=True)
@@ -479,6 +792,8 @@ class ResumableModelDownloader:
                     speed_mb_s=0.0,
                     resumed=resumed,
                     status="Đang kiểm tra mã băm SHA-256...",
+                    eta_sec=0.0,
+                    mirror_used=used_mirror,
                 )
             )
 
@@ -510,6 +825,8 @@ class ResumableModelDownloader:
                     speed_mb_s=0.0,
                     resumed=resumed,
                     status=f"Hoàn tất • SHA-256: {actual_sha[:12]}...",
+                    eta_sec=0.0,
+                    mirror_used=used_mirror,
                 )
             )
 
@@ -677,8 +994,135 @@ class LlamaCppLocalBackend:
                 return False, "", f"Lỗi suy luận llama-cpp-python: {exc}"
 
 
+class LlamaServerSidecar:
+    """
+    Isolated `llama-server` child-process manager so Local GGUF inference runs completely
+    out-of-process (if model OOMs or crashes, the AirTeach AI whiteboard stays 100% intact)
+    and terminates cleanly with zero lingering background RAM on shutdown.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen] = None
+        self._model_path: str = ""
+        self._base_url: str = ""
+
+    @staticmethod
+    def find_binary() -> str:
+        env_bin = os.environ.get("AIRTEACH_LLAMA_SERVER_BIN", "").strip()
+        if env_bin and Path(env_bin).exists():
+            return env_bin
+        found = shutil.which("llama-server")
+        if found:
+            return found
+        candidates = [
+            get_models_storage_dir() / ("llama-server.exe" if os.name == "nt" else "llama-server"),
+            get_models_storage_dir().parent / "bin" / ("llama-server.exe" if os.name == "nt" else "llama-server"),
+        ]
+        for c in candidates:
+            if c.exists() and c.is_file():
+                return str(c)
+        return ""
+
+    @staticmethod
+    def _pick_free_port(preferred: int = 8089) -> int:
+        for port in (preferred, 0):
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.bind(("127.0.0.1", port))
+                    return int(s.getsockname()[1])
+            except OSError:
+                continue
+        return preferred
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._proc is not None and self._proc.poll() is None
+
+    def ensure_started(self, gguf_path: Path, n_ctx: int = 4096, timeout_sec: float = 25.0) -> Tuple[bool, str, str]:
+        """Start isolated `llama-server` for `gguf_path` and wait until `/v1/models` responds."""
+        bin_path = self.find_binary()
+        if not bin_path:
+            return False, "", "Không tìm thấy tiến trình `llama-server` trên hệ thống."
+        model_file = Path(gguf_path).resolve()
+        if not model_file.exists() or not verify_gguf_magic(model_file):
+            return False, "", f"File GGUF không hợp lệ: {model_file.name}"
+
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None and self._model_path == str(model_file):
+                return True, self._base_url, ""
+            self._stop_unlocked()
+
+            port = self._pick_free_port(8089)
+            threads = max(2, min(12, (os.cpu_count() or 4) - 1))
+            cmd = [
+                bin_path,
+                "-m",
+                str(model_file),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "-c",
+                str(max(2048, int(n_ctx))),
+                "-t",
+                str(threads),
+            ]
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
+            try:
+                self._proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=creationflags,
+                )
+                self._model_path = str(model_file)
+                self._base_url = f"http://127.0.0.1:{port}"
+            except Exception as exc:
+                self._proc = None
+                self._model_path = ""
+                self._base_url = ""
+                return False, "", f"Không thể khởi chạy llama-server sidecar: {exc}"
+
+            base_url = self._base_url
+            proc = self._proc
+
+        deadline = time.monotonic() + max(5.0, float(timeout_sec))
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                self.stop()
+                return False, "", "Tiến trình llama-server đã dừng đột ngột khi nạp model."
+            ok_probe, _ = _probe_http_models(f"{base_url}/v1/models", timeout=0.6)
+            if ok_probe:
+                return True, base_url, ""
+            time.sleep(0.25)
+
+        self.stop()
+        return False, "", "Quá thời gian chờ khởi động llama-server sidecar."
+
+    def _stop_unlocked(self) -> None:
+        if self._proc is not None:
+            try:
+                if self._proc.poll() is None:
+                    self._proc.terminate()
+                    try:
+                        self._proc.wait(timeout=2.5)
+                    except subprocess.TimeoutExpired:
+                        self._proc.kill()
+                        self._proc.wait(timeout=1.5)
+            except Exception as exc:
+                _LOGGER.debug("llama-server sidecar stop note: %s", exc)
+        self._proc = None
+        self._model_path = ""
+        self._base_url = ""
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stop_unlocked()
+
+
 class ModelDownloadWorker(QThread):
-    """Background worker thread running `ResumableModelDownloader` without blocking GUI."""
+    """Background worker thread running `ResumableModelDownloader` (Rust-backed) without blocking GUI."""
 
     progress_changed = Signal(object)
     download_finished = Signal(bool, str, str)  # ok, file_path_or_err, sha256
@@ -688,17 +1132,24 @@ class ModelDownloadWorker(QThread):
         url: str,
         filename: Optional[str] = None,
         expected_sha256: str = "",
+        expected_min_bytes: int = 0,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self.url = url
         self.filename = filename
         self.expected_sha256 = expected_sha256
+        self.expected_min_bytes = int(max(0, expected_min_bytes))
         self.cancel_event = threading.Event()
         self._downloader = ResumableModelDownloader()
 
     def request_pause(self) -> None:
         self.cancel_event.set()
+        self._downloader.request_pause()
+
+    def request_cancel(self) -> None:
+        self.cancel_event.set()
+        self._downloader.request_cancel()
 
     def run(self) -> None:
         try:
@@ -707,6 +1158,7 @@ class ModelDownloadWorker(QThread):
                 dest_dir=get_models_storage_dir(),
                 filename=self.filename,
                 expected_sha256=self.expected_sha256,
+                expected_min_bytes=self.expected_min_bytes,
                 verify_gguf=True,
                 progress_cb=lambda prog: self.progress_changed.emit(prog),
                 cancel_event=self.cancel_event,
@@ -741,6 +1193,7 @@ class LocalAiManagerDialog(QDialog):
         self._local_provider = local_provider
         self._local_model = local_model
         self._download_worker: Optional[ModelDownloadWorker] = None
+        self._hw_profile: Dict[str, Any] = detect_system_hardware()
 
         self.setStyleSheet(
             """
@@ -860,12 +1313,17 @@ class LocalAiManagerDialog(QDialog):
         title_box.addWidget(sub_lbl)
         hdr.addLayout(title_box, 1)
 
-        open_dir_btn = QPushButton("Mở Thư Mục Model")
+        self._import_gguf_btn = QPushButton("📂 Nhập file .gguf")
+        self._import_gguf_btn.setObjectName("PrimaryBtn")
+        self._import_gguf_btn.setToolTip("Nhập trực tiếp file model .gguf đã có sẵn trên máy (không cần Internet)")
+        self._import_gguf_btn.clicked.connect(self._on_import_local_gguf)
+        open_dir_btn = QPushButton("Mở Thư Mục")
         open_dir_btn.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(get_models_storage_dir())))
         )
-        rescan_btn = QPushButton("Quét Lại Runtime")
+        rescan_btn = QPushButton("Quét Lại")
         rescan_btn.clicked.connect(self._on_rescan_clicked)
+        hdr.addWidget(self._import_gguf_btn)
         hdr.addWidget(open_dir_btn)
         hdr.addWidget(rescan_btn)
         root.addLayout(hdr)
@@ -900,6 +1358,11 @@ class LocalAiManagerDialog(QDialog):
         radio_row.addWidget(self._rb_hybrid)
         radio_row.addStretch(1)
         mode_lay.addLayout(radio_row)
+
+        self._hw_summary_lbl = QLabel(self._hw_profile["summary_vi"])
+        self._hw_summary_lbl.setWordWrap(True)
+        self._hw_summary_lbl.setStyleSheet("color: #00F5D4; font-size: 11px; font-weight: 600;")
+        mode_lay.addWidget(self._hw_summary_lbl)
 
         self._runtime_status_lbl = QLabel("Đang kiểm tra các engine AI Local...")
         self._runtime_status_lbl.setWordWrap(True)
@@ -1018,10 +1481,20 @@ class LocalAiManagerDialog(QDialog):
 
         info = QVBoxLayout()
         info.setSpacing(3)
-        badge = " • Khuyên dùng" if spec.recommended else ""
+        is_best_fit = spec.model_id == self._hw_profile.get("recommended_model_id")
+        if is_best_fit:
+            badge = "  ★ Phù hợp nhất với máy này"
+        elif spec.tier:
+            badge = f"  • Mức {spec.tier}"
+        elif spec.recommended:
+            badge = "  • Khuyên dùng"
+        else:
+            badge = ""
         title = QLabel(f"{spec.name}{badge}")
         title.setFont(QFont("Segoe UI", 11, QFont.Bold))
         title.setWordWrap(True)
+        if is_best_fit:
+            title.setStyleSheet("color: #00F5D4;")
         meta = QLabel(f"{spec.provider}  |  {spec.size_label}  |  {spec.ram_requirement}  |  {spec.languages}")
         meta.setWordWrap(True)
         meta.setStyleSheet("color: #38BDF8; font-size: 11px;")
@@ -1036,7 +1509,11 @@ class LocalAiManagerDialog(QDialog):
         dl_btn = QPushButton(f"Tải ({spec.size_label})")
         dl_btn.setObjectName("PrimaryBtn")
         dl_btn.setFixedWidth(128)
-        dl_btn.clicked.connect(lambda _=False, s=spec: self._start_download(s.download_url, s.filename, s.sha256))
+        dl_btn.clicked.connect(
+            lambda _=False, s=spec: self._start_download(
+                s.download_url, s.filename, s.sha256, expected_min_bytes=s.size_bytes
+            )
+        )
         lay.addWidget(dl_btn)
         return card
 
@@ -1110,8 +1587,31 @@ class LocalAiManagerDialog(QDialog):
             self._downloaded_container.addWidget(card)
 
     def _on_rescan_clicked(self) -> None:
+        self._hw_profile = detect_system_hardware()
+        if hasattr(self, "_hw_summary_lbl"):
+            self._hw_summary_lbl.setText(self._hw_profile["summary_vi"])
         self._refresh_runtime_badges()
         self._refresh_downloaded_list()
+
+    def _on_import_local_gguf(self) -> None:
+        fpath, _ = QFileDialog.getOpenFileName(
+            self,
+            "Chọn file model GGUF có sẵn trên máy tính",
+            str(get_models_storage_dir()),
+            "GGUF Models (*.gguf);;All Files (*)",
+        )
+        if not fpath:
+            return
+        try:
+            self._dl_status_lbl.setText(f"Đang kiểm tra và nhập file {Path(fpath).name}...")
+            dst_path, sha_hex = import_local_gguf_file(Path(fpath), copy_into_store=True)
+            self._dl_progress.setValue(100)
+            self._dl_progress.setFormat("100% • Đã nhập model ngoại tuyến")
+            self._dl_status_lbl.setText(f"Đã nhập thành công: {dst_path.name} (SHA-256: {sha_hex[:16]}...)")
+            self._activate_gguf(str(dst_path))
+        except Exception as exc:
+            QMessageBox.warning(self, "Không Thể Nhập Model", str(exc))
+            self._dl_status_lbl.setText(f"Nhập file thất bại: {exc}")
 
     def _on_download_custom_url(self) -> None:
         raw_url = self._custom_url_edit.text().strip()
@@ -1124,19 +1624,31 @@ class LocalAiManagerDialog(QDialog):
             return
         self._start_download(norm, fname, sha)
 
-    def _start_download(self, url: str, filename: str, expected_sha256: str = "") -> None:
+    def _start_download(
+        self,
+        url: str,
+        filename: str,
+        expected_sha256: str = "",
+        expected_min_bytes: int = 0,
+    ) -> None:
         if self._download_worker is not None and self._download_worker.isRunning():
             QMessageBox.information(self, "Đang Tải Model", "Vui lòng đợi tác vụ hiện tại hoàn tất hoặc nhấn Tạm Dừng.")
             return
         self._dl_progress.setValue(0)
-        self._dl_progress.setFormat(f"Đang kết nối tới {filename}...")
-        self._dl_status_lbl.setText(f"Chuẩn bị tải: {filename}")
+        self._dl_progress.setFormat(f"Đang kiểm tra ổ đĩa & kết nối tới {filename}...")
+        self._dl_status_lbl.setText(f"Chuẩn bị tải: {filename} (tự động chuyển mirror dự phòng khi cần)")
         self._pause_dl_btn.setEnabled(True)
         self._cancel_dl_btn.setEnabled(True)
         self._active_dl_filename = filename
         self._cancel_delete_part = False
 
-        worker = ModelDownloadWorker(url=url, filename=filename, expected_sha256=expected_sha256, parent=self)
+        worker = ModelDownloadWorker(
+            url=url,
+            filename=filename,
+            expected_sha256=expected_sha256,
+            expected_min_bytes=expected_min_bytes,
+            parent=self,
+        )
         worker.progress_changed.connect(self._on_download_progress)
         worker.download_finished.connect(self._on_download_finished)
         self._download_worker = worker
@@ -1151,15 +1663,31 @@ class LocalAiManagerDialog(QDialog):
     def _on_cancel_download(self) -> None:
         if self._download_worker is not None and self._download_worker.isRunning():
             self._cancel_delete_part = True
-            self._download_worker.request_pause()
+            self._download_worker.request_cancel()
             self._dl_status_lbl.setText("Đang hủy tác vụ tải và dọn file tạm...")
+
+    @staticmethod
+    def _format_eta(eta_sec: float) -> str:
+        s = int(round(max(0.0, float(eta_sec))))
+        if s <= 0:
+            return ""
+        if s < 60:
+            return f" • Còn {s}s"
+        m, rem = divmod(s, 60)
+        if m < 60:
+            return f" • Còn {m}p {rem:02d}s"
+        h, m_rem = divmod(m, 60)
+        return f" • Còn {h}g {m_rem:02d}p"
 
     def _on_download_progress(self, prog: DownloadProgress) -> None:
         self._dl_progress.setValue(int(round(prog.percent)))
         total_mb = prog.total_bytes / (1024.0 * 1024.0) if prog.total_bytes > 0 else 0.0
         done_mb = prog.downloaded_bytes / (1024.0 * 1024.0)
+        eta_part = self._format_eta(prog.eta_sec)
         if total_mb > 0:
-            self._dl_progress.setFormat(f"{prog.percent:.1f}% • {done_mb:.1f} / {total_mb:.1f} MB • {prog.speed_mb_s:.2f} MB/s")
+            self._dl_progress.setFormat(
+                f"{prog.percent:.1f}% • {done_mb:.1f} / {total_mb:.1f} MB • {prog.speed_mb_s:.2f} MB/s{eta_part}"
+            )
         else:
             self._dl_progress.setFormat(f"{done_mb:.1f} MB • {prog.speed_mb_s:.2f} MB/s")
         self._dl_status_lbl.setText(f"{prog.filename}: {prog.status}")

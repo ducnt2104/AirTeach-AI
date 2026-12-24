@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-AIRTEACH AI — CLEAN STUDIO DESKTOP APPLICATION (DNT - Victer)
-PySide6 + OpenCV + MediaPipe + ArcFace 5-Point 512D + Zero-Stray FSM + Hybrid Shape + Gemini 3.5 Flash
+AIRTEACH AI — BẢNG GIẢNG DẠY KHÔNG CHẠM & TRỢ LÝ SƯ PHẠM AI
+PySide6 60FPS Dual-Layer Canvas + Rust Core (PyO3) + MediaPipe Hands + Hybrid Local/Cloud AI
 """
 
 import os
@@ -190,7 +190,8 @@ from cv_engine.document_presenter import (
 )
 from cv_engine.gguf_model_manager import LocalAiManagerDialog, get_models_storage_dir, list_downloaded_models
 from cv_engine.radial_pie_menu import RadialPieMenuOverlay
-from cv_engine.rust_bridge import HAS_RUST_CORE, RUST_CORE_VERSION
+from cv_engine.rust_bridge import HAS_RUST_CORE, RUST_CORE_VERSION, auto_balance_classroom_frame_fast
+from cv_engine.session_store import WhiteboardSessionStore, serialize_scene_objects
 from cv_engine.spotlight_tour import SpotlightTourOverlay, build_default_airteach_spotlight_steps
 from cv_engine.user_guide_dialog import GestureCheatSheetDialog, OnboardingTourDialog, UserGuideDialog
 from cv_engine.subject_tracker import PoseTorsoEstimator, PrimaryTeacherLockTracker
@@ -236,6 +237,7 @@ from cv_engine.performance_pipeline import (
     compute_cv_tracking_size,
 )
 from cv_engine.shape_recognizer import (
+    apply_smart_ink_4tier,
     beautify_stroke,
     catmull_rom_spline,
     normalize_handwriting_stroke,
@@ -443,6 +445,7 @@ class CameraCaptureThread(threading.Thread):
 class VisionInferenceWorker(QThread):
     frame_ready = Signal(dict)
     calibration_done = Signal(dict)
+    calibration_progress = Signal(int, str)
     telemetry_ready = Signal(object)
 
     def __init__(self, initial_cam_idx: int = 0) -> None:
@@ -455,6 +458,8 @@ class VisionInferenceWorker(QThread):
         self.teacher_lock_enabled = bool(self.vision_cfg.subject_tracker.teacher_lock_enabled)
         self.perf_mode: str = "AUTO"  # "AUTO" | "ULTRA_LIGHT" | "BALANCED" | "HIGH_QUALITY"
         self.primary_hand_pref: str = "auto"  # "auto" | "right" | "left"
+        self.pointer_sensitivity: float = 1.0  # 0.6x .. 1.5x natural 1:1 cursor scaling
+        self.workspace_margin: float = 0.12
         self.prefer_hd = bool(self.vision_cfg.camera.prefer_hd)
         self.auth_mode: bool = True
         self.running = True
@@ -463,6 +468,9 @@ class VisionInferenceWorker(QThread):
         self._switch_requested: Optional[int] = None
         self._reopen_requested: bool = False
         self._calibrate_requested: bool = False
+        self._quick_calib_until: float = 0.0
+        self._quick_calib_last_sec: int = -1
+        self._quick_calib_samples: List[Dict[str, float]] = []
         self._was_pinched = False
         self._frame_lock = threading.Lock()
         self._latest_frame: Optional[np.ndarray] = None
@@ -475,6 +483,19 @@ class VisionInferenceWorker(QThread):
 
     def request_auto_calibration(self) -> None:
         self._calibrate_requested = True
+
+    def request_quick_calibration_3s(self) -> None:
+        """Start a 3-second guided classroom lighting + hand-distance + workspace calibration."""
+        self._quick_calib_samples = []
+        self._quick_calib_last_sec = 4
+        self._quick_calib_until = time.monotonic() + 3.0
+        self.calibration_progress.emit(3, "Giữ bàn tay mở trong khung hình (3 giây)...")
+
+    def set_pointer_sensitivity(self, sensitivity: float) -> None:
+        self.pointer_sensitivity = max(0.6, min(1.5, float(sensitivity)))
+
+    def set_workspace_margin(self, margin: float) -> None:
+        self.workspace_margin = max(0.06, min(0.24, float(margin)))
 
     def set_debug_hud(self, enabled: bool) -> None:
         self.debug_hud_enabled = bool(enabled)
@@ -794,6 +815,10 @@ class VisionInferenceWorker(QThread):
                     exposure_ctrl.check_interval_n = preset.exposure_interval_n
                     teacher_tracker.set_enabled(self.teacher_lock_enabled)
                     dual_coord.set_primary_preference(self.primary_hand_pref)
+                    hand_engine.left_fsm.set_pointer_sensitivity(self.pointer_sensitivity)
+                    hand_engine.right_fsm.set_pointer_sensitivity(self.pointer_sensitivity)
+                    hand_engine.left_fsm.set_workspace_margin(self.workspace_margin)
+                    hand_engine.right_fsm.set_workspace_margin(self.workspace_margin)
 
                     dt = max(1e-3, t_cv_start - last_time)
                     last_time = t_cv_start
@@ -1039,23 +1064,26 @@ class VisionInferenceWorker(QThread):
                             )
 
                         # Draw Active Workspace Margin Guide (12%..88% -> 0%..100% screen corners)
-                        mx0, my0 = int(0.12 * disp_w), int(0.12 * disp_h)
-                        mx1, my1 = int(0.88 * disp_w), int(0.88 * disp_h)
+                        mx0 = int(self.workspace_margin * disp_w)
+                        my0 = int(self.workspace_margin * disp_h)
+                        mx1 = int((1.0 - self.workspace_margin) * disp_w)
+                        my1 = int((1.0 - self.workspace_margin) * disp_h)
                         cv2.rectangle(display_bgr, (mx0, my0), (mx1, my1), (79, 70, 229), 1, cv2.LINE_AA)
 
-                        n_hands_active = int(left_hand is not None) + int(right_hand is not None)
-                        overlay_txt = f"FPS:{smoothed_fps:.0f} | L:{cv_latency_ms:.0f}ms | H:{n_hands_active}/2"
-                        cv2.rectangle(display_bgr, (4, 4), (min(disp_w - 4, 240), 22), (15, 23, 42), -1)
-                        cv2.putText(
-                            display_bgr,
-                            overlay_txt,
-                            (8, 16),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            font_scale_f,
-                            (0, 245, 212),
-                            1,
-                            cv2.LINE_AA,
-                        )
+                        if self.debug_hud_enabled:
+                            n_hands_active = int(left_hand is not None) + int(right_hand is not None)
+                            overlay_txt = f"FPS:{smoothed_fps:.0f} | L:{cv_latency_ms:.0f}ms | H:{n_hands_active}/2"
+                            cv2.rectangle(display_bgr, (4, 4), (min(disp_w - 4, 240), 22), (15, 23, 42), -1)
+                            cv2.putText(
+                                display_bgr,
+                                overlay_txt,
+                                (8, 16),
+                                cv2.FONT_HERSHEY_SIMPLEX,
+                                font_scale_f,
+                                (0, 245, 212),
+                                1,
+                                cv2.LINE_AA,
+                            )
 
                     gesture = "IDLE"
                     pose_tag = "IDLE"
@@ -1115,6 +1143,73 @@ class VisionInferenceWorker(QThread):
                                 2,
                                 cv2.LINE_AA,
                             )
+
+                    if self._quick_calib_until > 0.0:
+                        rem_sec = max(0, int(math.ceil(self._quick_calib_until - now_mono)))
+                        mean_luma_s = float(light_metrics.get("mean_luma") or 120.0)
+                        palm_s_q = 0.0
+                        if primary is not None and isinstance(primary.get("lm"), list) and len(primary["lm"]) >= 10:
+                            p0_q = primary["lm"][0]
+                            p9_q = primary["lm"][9]
+                            palm_s_q = math.hypot(float(p0_q[0]) - float(p9_q[0]), float(p0_q[1]) - float(p9_q[1]))
+                        self._quick_calib_samples.append({
+                            "luma": mean_luma_s,
+                            "palm": palm_s_q,
+                            "cx": float(cursor_norm[0]) if cursor_norm is not None else 0.5,
+                            "cy": float(cursor_norm[1]) if cursor_norm is not None else 0.5,
+                        })
+                        if rem_sec != self._quick_calib_last_sec and rem_sec > 0:
+                            self._quick_calib_last_sec = rem_sec
+                            self.calibration_progress.emit(
+                                rem_sec,
+                                f"Đang hiệu chuẩn ánh sáng & tầm tay... còn {rem_sec} giây",
+                            )
+                        if now_mono >= self._quick_calib_until:
+                            self._quick_calib_until = 0.0
+                            self._quick_calib_last_sec = -1
+                            samples = self._quick_calib_samples or [{"luma": mean_luma_s, "palm": palm_s_q}]
+                            avg_luma = sum(s["luma"] for s in samples) / len(samples)
+                            valid_palms = [s["palm"] for s in samples if s["palm"] > 0.015]
+                            avg_palm = (sum(valid_palms) / len(valid_palms)) if valid_palms else 0.0
+                            if avg_palm > 0.015:
+                                est_dist_m = round(max(0.4, min(3.5, 0.22 / avg_palm)), 2)
+                            elif face_bbox is not None and face_bbox[2] > 0.02:
+                                est_dist_m = round(max(0.4, min(3.5, 0.24 / float(face_bbox[2]))), 2)
+                            else:
+                                est_dist_m = 1.60
+                            exposure_ctrl.low_light_mean_luma = 88.0 if avg_luma < 95.0 else 72.0
+                            base_cutoff = float(vcfg.gesture_3d.one_euro_min_cutoff)
+                            if est_dist_m >= 2.0:
+                                hand_engine.min_detection_confidence = 0.30
+                                hand_engine.roi_expand_factor = 2.4
+                                self.workspace_margin = 0.14
+                                new_cutoff = max(1.8, round(base_cutoff * 0.85, 2))
+                            elif est_dist_m <= 0.9:
+                                hand_engine.min_detection_confidence = 0.36
+                                hand_engine.roi_expand_factor = 2.1
+                                self.workspace_margin = 0.10
+                                new_cutoff = base_cutoff
+                            else:
+                                hand_engine.min_detection_confidence = 0.34
+                                hand_engine.roi_expand_factor = 2.2
+                                self.workspace_margin = 0.12
+                                new_cutoff = base_cutoff
+                            hand_engine.left_fsm.set_one_euro_min_cutoff(new_cutoff)
+                            hand_engine.right_fsm.set_one_euro_min_cutoff(new_cutoff)
+                            hand_engine.left_fsm.set_workspace_margin(self.workspace_margin)
+                            hand_engine.right_fsm.set_workspace_margin(self.workspace_margin)
+                            self._quick_calib_samples = []
+                            self.calibration_done.emit({
+                                "ok": True,
+                                "mean_luma": round(avg_luma, 1),
+                                "est_distance_m": est_dist_m,
+                                "lighting_mode": str(light_metrics.get("lighting_mode", "NORMAL")),
+                                "workspace_margin": self.workspace_margin,
+                                "sensitivity": self.pointer_sensitivity,
+                                "message_vi": (
+                                    f"Hiệu chuẩn xong: Cự ly ~{est_dist_m:.1f}m • Độ nhạy {self.pointer_sensitivity:.1f}x • Ánh sáng đã tối ưu"
+                                ),
+                            })
 
                     if calib_now:
                         self._calibrate_requested = False
@@ -1560,15 +1655,15 @@ class AuthGateWidget(QWidget):
         root.setContentsMargins(24, 16, 24, 16)
         root.setSpacing(12)
 
-        # Brand Header with SVG Logo (AirTeach AI — DNT - Victer)
+        # Brand Header with SVG Logo
         hdr_row = QHBoxLayout()
         hdr_row.addStretch(1)
         hdr_row.addWidget(make_brand_logo_widget(48))
         title_box = QVBoxLayout()
         title_box.setSpacing(2)
-        title = QLabel("AIRTEACH AI — CỔNG ĐĂNG KÝ & ĐĂNG NHẬP GIÁO VIÊN")
+        title = QLabel("AIRTEACH AI — ĐĂNG NHẬP GIÁO VIÊN")
         title.setStyleSheet(f"font-size: 19px; font-weight: 800; color: {TEXT_LIGHT};")
-        sub_lbl = QLabel("Tổ chức DNT - Victer • Face ID 5-điểm (512-D ArcFace) & Bảo mật PBKDF2")
+        sub_lbl = QLabel("Nhận diện khuôn mặt nhanh & bảo mật mã PIN cục bộ")
         sub_lbl.setStyleSheet(f"font-size: 12px; color: {SECONDARY_TEAL}; font-weight: 600;")
         title_box.addWidget(title)
         title_box.addWidget(sub_lbl)
@@ -1588,7 +1683,7 @@ class AuthGateWidget(QWidget):
         left_layout.setContentsMargins(16, 14, 16, 14)
 
         cam_hdr = QHBoxLayout()
-        self.cam_title_lbl = QLabel("Webcam Face ID (4:3 • 112x112 5-Điểm)")
+        self.cam_title_lbl = QLabel("Camera nhận diện khuôn mặt")
         self.cam_title_lbl.setStyleSheet(f"color: {TEXT_LIGHT}; font-weight: 600; font-size: 13px;")
         cam_hdr.addWidget(self.cam_title_lbl)
         cam_hdr.addStretch(1)
@@ -1618,7 +1713,7 @@ class AuthGateWidget(QWidget):
         self.angle_hint_lbl.setStyleSheet(f"color: {BRIGHT_YELLOW}; font-size: 12px; font-weight: 700;")
         left_layout.addWidget(self.angle_hint_lbl)
 
-        self.capture_face_btn = QPushButton("Chụp Mẫu Khuôn Mặt 5-Góc (0/5 mẫu)")
+        self.capture_face_btn = QPushButton("Chụp mẫu khuôn mặt (0/5 góc)")
         self.capture_face_btn.setFixedHeight(36)
         self.capture_face_btn.setStyleSheet(
             f"background: {PRIMARY_INDIGO}; color: {TEXT_LIGHT}; font-weight: 700; border-radius: 8px;"
@@ -1629,7 +1724,7 @@ class AuthGateWidget(QWidget):
         self.cosine_bar = QProgressBar()
         self.cosine_bar.setRange(0, 100)
         self.cosine_bar.setValue(0)
-        self.cosine_bar.setFormat(f"ArcFace 512-D Cosine: 0.00 / {DEFAULT_ARCFACE_THRESHOLD:.2f}")
+        self.cosine_bar.setFormat(f"Độ khớp khuôn mặt: 0% / {int(round(DEFAULT_ARCFACE_THRESHOLD * 100))}%")
         left_layout.addWidget(self.cosine_bar)
 
         body.addWidget(left_card, stretch=1)
@@ -1692,7 +1787,7 @@ class AuthGateWidget(QWidget):
         si_layout.addWidget(self.si_user_combo)
 
         si_pin_lbl = QLabel(
-            f"Nhập mã PIN đã đăng ký (hoặc bật Camera quét Face ID Cosine >= {DEFAULT_ARCFACE_THRESHOLD:.2f}):"
+            "Nhập mã PIN đã đăng ký hoặc nhìn vào Camera để đăng nhập tự động:"
         )
         si_pin_lbl.setWordWrap(True)
         si_layout.addWidget(si_pin_lbl)
@@ -1711,8 +1806,8 @@ class AuthGateWidget(QWidget):
         si_layout.addWidget(self.si_login_btn)
         si_layout.addStretch(1)
 
-        self.tabs.addTab(tab_signup, "TAB 1: ĐĂNG KÝ TÀI KHOẢN MỚI")
-        self.tabs.addTab(tab_signin, "TAB 2: ĐĂNG NHẬP")
+        self.tabs.addTab(tab_signup, "Đăng ký tài khoản")
+        self.tabs.addTab(tab_signin, "Đăng nhập")
         body.addWidget(self.tabs, stretch=1)
 
         root.addLayout(body)
@@ -1723,8 +1818,7 @@ class AuthGateWidget(QWidget):
         self.status_lbl.setStyleSheet(f"font-size: 13px; font-weight: 600; color: {SECONDARY_TEAL};")
         root.addWidget(self.status_lbl)
 
-        # Footer attribution (DNT - Victer)
-        footer_lbl = QLabel("AirTeach AI • Phát triển bởi Tổ chức DNT - Victer • Lưu trữ cục bộ an toàn")
+        footer_lbl = QLabel("AirTeach AI • Bảng giảng dạy thông minh • Hồ sơ giáo viên lưu cục bộ trên máy")
         footer_lbl.setAlignment(Qt.AlignCenter)
         footer_lbl.setStyleSheet(f"font-size: 11px; color: {TEXT_MUTED};")
         root.addWidget(footer_lbl)
@@ -1809,7 +1903,7 @@ class AuthGateWidget(QWidget):
                     )
                     self.cosine_bar.setValue(int(max(0.0, min(1.0, sim)) * 100))
                     self.cosine_bar.setFormat(
-                        f"ArcFace 5-Pt Cosine: {sim:.3f} / {DEFAULT_ARCFACE_THRESHOLD:.2f} (Liveness: {self.last_liveness_diff:.2f})"
+                        f"Độ khớp khuôn mặt: {int(round(max(0.0, min(1.0, sim)) * 100))}% / {int(round(DEFAULT_ARCFACE_THRESHOLD * 100))}%"
                     )
                     if sim >= DEFAULT_ARCFACE_THRESHOLD and self.last_liveness_diff >= 0.03:
                         self.cam_worker.resume_camera_hardware()
@@ -1984,7 +2078,7 @@ class VoiceQuestionWorker(QThread):
 
 
 class MiniCameraHudOverlay(QFrame):
-    """Toggleable top-right floating Mini Camera HUD with live skeleton, gesture badge, FPS & 1-click Auto-Calibrate."""
+    """Toggleable top-right floating Mini Camera HUD with live skeleton, gesture badge & 3-second Quick Calibration."""
 
     calibrate_clicked = Signal()
     gesture_map_clicked = Signal()
@@ -1992,6 +2086,7 @@ class MiniCameraHudOverlay(QFrame):
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
+        self.show_debug_telemetry: bool = False
         self.setFixedWidth(224)
         self.setStyleSheet(
             f"background: rgba(15, 23, 42, 228); border: 1.5px solid {SECONDARY_TEAL}; border-radius: 10px;"
@@ -2002,7 +2097,7 @@ class MiniCameraHudOverlay(QFrame):
 
         hdr = QHBoxLayout()
         hdr.setSpacing(4)
-        self.badge_lbl = QLabel("POINTER")
+        self.badge_lbl = QLabel("CON TRỎ")
         self.badge_lbl.setAlignment(Qt.AlignCenter)
         self.badge_lbl.setFixedHeight(20)
         self.badge_lbl.setStyleSheet(
@@ -2010,7 +2105,7 @@ class MiniCameraHudOverlay(QFrame):
         )
         hdr.addWidget(self.badge_lbl, stretch=1)
 
-        self.fps_lbl = QLabel("0 FPS")
+        self.fps_lbl = QLabel("Sẵn sàng")
         self.fps_lbl.setStyleSheet(
             f"color: {NEON_CYAN}; font-size: 10px; font-weight: 800; border: none; background: transparent;"
         )
@@ -2018,7 +2113,7 @@ class MiniCameraHudOverlay(QFrame):
 
         hide_btn = QPushButton("✕")
         hide_btn.setFixedSize(18, 18)
-        hide_btn.setToolTip("Ẩn Mini Camera HUD (Phím H)")
+        hide_btn.setToolTip("Ẩn khung Camera thu gọn (Phím H)")
         hide_btn.setStyleSheet(
             f"background: {SURFACE_DARK}; color: {TEXT_MUTED}; border: none; border-radius: 4px; font-size: 10px; font-weight: 700;"
         )
@@ -2037,9 +2132,9 @@ class MiniCameraHudOverlay(QFrame):
 
         act_row = QHBoxLayout()
         act_row.setSpacing(4)
-        self.calib_btn = QPushButton("Cân chỉnh Sáng")
+        self.calib_btn = QPushButton("Hiệu chuẩn 3s")
         self.calib_btn.setFixedHeight(24)
-        self.calib_btn.setToolTip("Tự động đo độ sáng và cự ly 1.5m–3.5m để tối ưu nhận diện bàn tay")
+        self.calib_btn.setToolTip("Hiệu chuẩn nhanh 3 giây: tự cân bằng ánh sáng lớp học & tầm tay")
         self.calib_btn.setStyleSheet(
             f"background: {SURFACE_DARK}; color: {BRIGHT_YELLOW}; border: 1px solid {BORDER_SLATE}; border-radius: 6px; font-size: 10px; font-weight: 700; padding: 0 5px;"
         )
@@ -2074,7 +2169,20 @@ class MiniCameraHudOverlay(QFrame):
         paused: bool = False,
     ) -> None:
         badge_upper = (badge or "POINTER").upper()
-        self.badge_lbl.setText(badge_upper)
+        vi_map = {
+            "POINTER": "CON TRỎ",
+            "DRAWING": "ĐANG VẼ",
+            "HIGHLIGHTER": "DẠ QUANG",
+            "ERASER": "ĐANG TẨY",
+            "LOCKED": "TẠM KHÓA",
+            "NEXT SLIDE": "TRANG SAU",
+            "PREV SLIDE": "TRANG TRƯỚC",
+            "SCROLL DOWN": "CUỘN XUỐNG",
+            "SCROLL UP": "CUỘN LÊN",
+            "AI SLIDE": "TRỢ LÝ AI",
+            "ZOOM / PAN": "THU PHÓNG",
+        }
+        self.badge_lbl.setText(vi_map.get(badge_upper, badge_upper))
         if badge_upper in ("DRAWING", "HIGHLIGHTER"):
             bg_c, fg_c = NEON_CYAN, BG_DARK
         elif badge_upper in ("ERASER", "LOCKED"):
@@ -2086,7 +2194,10 @@ class MiniCameraHudOverlay(QFrame):
         self.badge_lbl.setStyleSheet(
             f"background: {bg_c}; color: {fg_c}; border-radius: 5px; padding: 1px 6px; font-size: 10px; font-weight: 800;"
         )
-        self.fps_lbl.setText(f"{fps:.0f} FPS" if fps > 0.5 else "Mouse")
+        if self.show_debug_telemetry:
+            self.fps_lbl.setText(f"{fps:.0f} FPS" if fps > 0.5 else "Chuột")
+        else:
+            self.fps_lbl.setText("Camera" if fps > 0.5 else "Chuột")
         if info_text:
             self.info_lbl.setText(info_text)
 
@@ -2386,6 +2497,17 @@ class SmartboardCanvas(QWidget):
     file_dropped = Signal(str)
     pie_tool_selected = Signal(str)
     guide_requested = Signal()
+    drawing_activity_changed = Signal(bool)
+
+    BOARD_BG_MODES = (
+        ("dark", "Bảng đen hiện đại"),
+        ("white", "Bảng trắng"),
+        ("greenboard", "Bảng xanh chống lóa"),
+        ("lined", "Giấy kẻ ngang"),
+        ("grid", "Ô ly / Caro"),
+        ("dot_grid", "Lưới chấm (Dot Grid)"),
+        ("axes", "Hệ trục tọa độ Oxy"),
+    )
 
     def __init__(self) -> None:
         super().__init__()
@@ -2395,6 +2517,9 @@ class SmartboardCanvas(QWidget):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
         self.dark_mode = True
+        self.board_bg_mode: str = "dark"
+        self.transparent_overlay: bool = False
+        self.show_debug_telemetry: bool = False
         self.grid_enabled = True
         self.slide_visible = True
         self.smart_shape_enabled = True
@@ -2405,6 +2530,15 @@ class SmartboardCanvas(QWidget):
         self.ink_color = QColor(NEON_CYAN)
         self.highlighter_color = QColor(250, 204, 21, 96)
         self.pen_thickness = 4
+
+        # Answer Curtain / Spotlight Shade state
+        self.curtain_mode: str = "OFF"  # OFF | BOTTOM | TOP | LEFT | RIGHT | SPOTLIGHT
+        self.curtain_ratio: float = 0.52
+        self.spotlight_pos: QPointF = QPointF(420.0, 300.0)
+        self.spotlight_radius: float = 140.0
+        self._dragging_curtain: bool = False
+        self._three_finger_hold_start_ms: Optional[float] = None
+        self._radial_menu_gesture_triggered: bool = False
 
         self.drawing_fsm = ZeroStrayStrokeDrawingFsm(
             pinch_enter=0.32,
@@ -2442,7 +2576,7 @@ class SmartboardCanvas(QWidget):
         self.lecture_doc: Optional[LectureDocument] = None
         self.slide_annotations: Dict[int, Dict[str, List[Any]]] = {}
         self.current_stroke: List[QPointF] = []
-        self.laser_trail: deque = deque(maxlen=48)
+        self.laser_trail: deque = deque(maxlen=96)
         self._stroke_start_ms: float = 0.0
         self._last_motion_ms: float = 0.0
         self._last_motion_pt: Optional[QPointF] = None
@@ -2467,17 +2601,17 @@ class SmartboardCanvas(QWidget):
         self._scaled_page_pixmap_cache: OrderedDict[Tuple[int, int, int, int], QPixmap] = OrderedDict()
         self._scene_rev: int = 0
 
-        # Neutral clean guide slide only (zero personal sample data)
+        # Clean teacher-friendly quick guide card (zero sample/competition clutter)
         self.slides: List[Dict[str, Any]] = [
             {
-                "title": "DNT - Victer Guide • Hướng dẫn nhanh AirTeach AI",
-                "subtitle": f"Bảng trắng không chạm & Trình chiếu Word / PDF / PPTX / Ảnh + {DEFAULT_GEMINI_MODEL}",
+                "title": "Hướng dẫn nhanh AirTeach AI",
+                "subtitle": "Bảng giảng dạy không chạm · Trình chiếu PDF / PowerPoint / Word / Ảnh · Trợ lý AI",
                 "bullets": [
-                    "• 1 tay: Giơ 1 ngón trỏ để vẽ · 2 ngón di con trỏ · Chụm Cái+Trỏ kéo Object · Xòe 5 ngón tẩy · Vẫy trái/phải đổi Slide.",
-                    "• 2 tay: Chụm 2 tay phóng to/thu nhỏ 25–400% · Xòe 2 tay (hoặc nắm 2 tay) kéo bảng / cuộn tài liệu.",
-                    "• Chuột phải (Nhấn giữ → kéo → thả): Mở Bảng Tròn 8 công cụ · Cuộn chuột để Zoom · Ctrl+0: Về Giữa.",
+                    "• 1 tay: Giơ 1 ngón trỏ để viết · 2 ngón di con trỏ · Chụm Cái+Trỏ kéo đối tượng · Xòe 5 ngón tẩy · Vẫy trái/phải đổi trang.",
+                    "• 2 tay: Chụm 2 tay phóng to/thu nhỏ · Xòe 2 tay kéo bảng / cuộn tài liệu · Giơ 3 ngón giữ nhẹ để mở Menu tròn.",
+                    "• Chuột phải (nhấn giữ → kéo → thả): Mở Menu tròn nhanh · Ctrl+Shift+O: Bảng trong suốt đè ứng dụng · F1: Sổ tay đầy đủ.",
                 ],
-                "formula": "Ctrl+Z: Hoàn tác  |  F1: Hướng dẫn chi tiết  |  Space+Kéo / Chuột giữa: Di chuyển bảng",
+                "formula": "Ctrl+Z: Hoàn tác  |  L: Khoanh hỏi AI  |  Ctrl+Shift+C: Rèm che đáp án  |  Ctrl+0: Về 100%",
                 "pixmap": None,
                 "is_tutorial": True,
             }
@@ -2542,9 +2676,10 @@ class SmartboardCanvas(QWidget):
         lab_layout.setSpacing(4)
         for act_id, lbl_txt, col in (
             (LassoQuickAction.SOLVE_AI.value, "Giải bằng AI", PRIMARY_INDIGO),
-            (LassoQuickAction.WRITE_SOLUTION_TO_BOARD.value, "Viết lời giải lên bảng", "#0D9488"),
-            (LassoQuickAction.BEAUTIFY_LATEX.value, "Làm đẹp chữ/LaTeX", "#7C3AED"),
-            (LassoQuickAction.EXPLAIN_QUICK.value, "Giải thích nhanh", SURFACE_DARK),
+            (LassoQuickAction.WRITE_SOLUTION_TO_BOARD.value, "Viết lời giải", "#0D9488"),
+            (LassoQuickAction.BEAUTIFY_LATEX.value, "Chữ in / LaTeX", "#7C3AED"),
+            (LassoQuickAction.GENERATE_QUIZ.value, "3 câu trắc nghiệm", "#D97706"),
+            (LassoQuickAction.EXPLAIN_QUICK.value, "Tóm tắt nhanh", SURFACE_DARK),
         ):
             btn = QPushButton(lbl_txt)
             btn.setFixedHeight(26)
@@ -2673,6 +2808,7 @@ class SmartboardCanvas(QWidget):
             layer=layer_idx,
             points=pts_xy,
             raw_points=raw_xy,
+            widths=[float(w) for w in (s.get("widths") or [])],
             color=col_hex,
             thickness=float(s.get("thickness", 4.0)),
             is_highlighter=bool(s.get("is_highlighter", False)),
@@ -2794,6 +2930,7 @@ class SmartboardCanvas(QWidget):
                     "_obj_id": obj.id,
                     "points": [QPointF(px, py) for (px, py) in obj.points],
                     "raw_points": [QPointF(px, py) for (px, py) in (obj.raw_points or obj.points)],
+                    "widths": list(obj.widths),
                     "shape_type": obj.shape_type,
                     "shape_label_vi": obj.shape_label_vi,
                     "confidence": obj.confidence,
@@ -3938,12 +4075,162 @@ class SmartboardCanvas(QWidget):
 
     def set_dark_mode(self, dark: bool) -> None:
         self.dark_mode = bool(dark)
+        if self.board_bg_mode in ("dark", "white"):
+            self.board_bg_mode = "dark" if self.dark_mode else "white"
         if hasattr(self, "nav_hud") and self.nav_hud is not None:
             self.nav_hud.set_dark_mode(self.dark_mode)
         if hasattr(self, "pie_menu") and self.pie_menu is not None:
             self.pie_menu.set_dark_mode(self.dark_mode)
         self._bump_scene()
         self.update()
+
+    def set_board_bg_mode(self, mode: str) -> None:
+        valid = {m[0] for m in self.BOARD_BG_MODES}
+        m = str(mode or "dark").strip().lower()
+        if m not in valid:
+            m = "dark"
+        self.board_bg_mode = m
+        self.dark_mode = m in ("dark", "greenboard")
+        if hasattr(self, "nav_hud") and self.nav_hud is not None:
+            self.nav_hud.set_dark_mode(self.dark_mode)
+        if hasattr(self, "pie_menu") and self.pie_menu is not None:
+            self.pie_menu.set_dark_mode(self.dark_mode)
+        # Ensure high-contrast default ink when switching between light and dark teaching boards
+        if not self.dark_mode and self.ink_color.name().upper() in ("#FFFFFF", "#00F5D4", "#FEE440"):
+            self.ink_color = QColor("#0F172A")
+        elif self.dark_mode and self.ink_color.name().upper() == "#0F172A":
+            self.ink_color = QColor(NEON_CYAN)
+        self._bump_scene()
+        self.update()
+
+    def set_transparent_overlay(self, enabled: bool) -> None:
+        self.transparent_overlay = bool(enabled)
+        self.setAttribute(Qt.WA_TranslucentBackground, self.transparent_overlay)
+        self.setAutoFillBackground(not self.transparent_overlay)
+        self.toggle_slide_btn.setVisible(not self.transparent_overlay)
+        self.clear_tutorial_btn.setVisible((not self.transparent_overlay) and any(s.get("is_tutorial") for s in self.slides))
+        if hasattr(self, "nav_hud") and self.nav_hud is not None:
+            self.nav_hud.setVisible(not self.transparent_overlay)
+        if hasattr(self, "quick_tip_banner") and self.quick_tip_banner is not None:
+            if self.transparent_overlay:
+                self.quick_tip_banner.setVisible(False)
+        self._bump_scene()
+        self.update()
+
+    def set_curtain_mode(self, mode: str) -> None:
+        m = str(mode or "OFF").strip().upper()
+        if m not in ("OFF", "BOTTOM", "TOP", "LEFT", "RIGHT", "SPOTLIGHT"):
+            m = "OFF"
+        self.curtain_mode = m
+        if m == "SPOTLIGHT":
+            self.spotlight_pos = QPointF(max(120.0, self.width() * 0.5), max(120.0, self.height() * 0.5))
+        labels = {
+            "OFF": "Đã tắt rèm che đáp án",
+            "BOTTOM": "Rèm che từ dưới — Kéo thanh để mở đáp án",
+            "TOP": "Rèm che từ trên — Kéo thanh để mở đáp án",
+            "LEFT": "Rèm che từ trái — Kéo thanh để mở đáp án",
+            "RIGHT": "Rèm che từ phải — Kéo thanh để mở đáp án",
+            "SPOTLIGHT": "Đèn chiếu Spotlight — Di chuột/tay để soi trọng tâm",
+        }
+        self.show_gesture_toast(labels.get(m, m), duration_ms=1350.0)
+        self.update()
+
+    def open_radial_menu_at_cursor(self) -> None:
+        center = self.cursor_pos or QPointF(self.width() * 0.5, self.height() * 0.5)
+        self.pie_menu.open_at(center, smart_shape_enabled=self.smart_shape_enabled)
+        self.update()
+
+    def export_session_snapshot(self) -> Dict[str, Any]:
+        """Serialize active board state (all page layers, objects, calligraphy widths & bg mode) for SQLite auto-save."""
+        pages_out: Dict[str, List[Dict[str, Any]]] = {}
+        for slide_idx in sorted(self.slide_annotations.keys()):
+            sc = self._sync_legacy_into_scene(slide_idx)
+            ser = serialize_scene_objects(sc.ordered_objects())
+            if ser:
+                pages_out[str(slide_idx)] = ser
+        return {
+            "board_bg_mode": self.board_bg_mode,
+            "dark_mode": bool(self.dark_mode),
+            "current_slide_idx": int(self.current_slide_idx),
+            "slide_count": max(1, len(self.slides)),
+            "pages": pages_out,
+        }
+
+    def restore_session_snapshot(self, data: Dict[str, Any]) -> int:
+        """Restore strokes, shapes, text & sticky notes from an auto-saved SQLite session."""
+        if not isinstance(data, dict):
+            return 0
+        bg = str(data.get("board_bg_mode") or "").strip().lower()
+        if bg in {m[0] for m in self.BOARD_BG_MODES}:
+            self.set_board_bg_mode(bg)
+        pages = data.get("pages")
+        if not isinstance(pages, dict):
+            return 0
+        restored = 0
+        for idx_str, items in pages.items():
+            try:
+                p_idx = max(0, int(idx_str))
+            except (TypeError, ValueError):
+                continue
+            while len(self.slides) <= p_idx:
+                self.slides.append({
+                    "title": f"Trang {len(self.slides) + 1}",
+                    "subtitle": "",
+                    "bullets": [],
+                    "formula": "",
+                    "pixmap": None,
+                    "aspect_ratio": 16.0 / 9.0,
+                    "is_tutorial": False,
+                    "is_blank": True,
+                })
+            layer = self._ensure_slide_layer(p_idx)
+            sc: SlideSceneGraph = layer["scene"]
+            sc.objects.clear()
+            sc.selected_ids.clear()
+            for raw in (items or []):
+                if not isinstance(raw, dict):
+                    continue
+                pts = [(float(p[0]), float(p[1])) for p in (raw.get("points") or []) if isinstance(p, (list, tuple)) and len(p) >= 2]
+                rpts = [(float(p[0]), float(p[1])) for p in (raw.get("raw_points") or []) if isinstance(p, (list, tuple)) and len(p) >= 2]
+                obj = CanvasObject(
+                    id=str(raw.get("id") or new_object_id("obj")),
+                    obj_type=str(raw.get("obj_type") or "stroke"),
+                    x=float(raw.get("x", 0.0)),
+                    y=float(raw.get("y", 0.0)),
+                    w=max(16.0, float(raw.get("w", 40.0))),
+                    h=max(16.0, float(raw.get("h", 40.0))),
+                    rotation=float(raw.get("rotation", 0.0)),
+                    z_index=int(raw.get("z_index", sc.next_z_index())),
+                    layer=p_idx,
+                    points=pts,
+                    raw_points=rpts or list(pts),
+                    widths=[float(w) for w in (raw.get("widths") or [])],
+                    color=str(raw.get("color") or NEON_CYAN),
+                    fill_color=str(raw.get("fill_color") or ""),
+                    bg_color=str(raw.get("bg_color") or ""),
+                    border_color=str(raw.get("border_color") or ""),
+                    thickness=float(raw.get("thickness", 4.0)),
+                    is_highlighter=bool(raw.get("is_highlighter", False)),
+                    is_beautified=bool(raw.get("is_beautified", False)),
+                    shape_type=str(raw.get("shape_type") or "FREEHAND"),
+                    shape_label_vi=str(raw.get("shape_label_vi") or ""),
+                    confidence=float(raw.get("confidence", 0.0)),
+                    text=str(raw.get("text") or ""),
+                    raw_text=str(raw.get("raw_text") or ""),
+                    font_size=int(raw.get("font_size", 16)),
+                    is_ai=bool(raw.get("is_ai", False)),
+                )
+                sc.add_object(obj, record_undo=False, select=False)
+                restored += 1
+            self._sync_scene_to_legacy(p_idx)
+        target_idx = max(0, min(len(self.slides) - 1, int(data.get("current_slide_idx", 0))))
+        if self.slides:
+            self.current_slide_idx = target_idx
+            self.clear_tutorial_btn.setVisible(any(s.get("is_tutorial") for s in self.slides))
+        self.slides_changed.emit()
+        self._bump_scene()
+        self.update()
+        return restored
 
     def _emit_lasso_action(self, action_id: str) -> None:
         if self.lasso_region is not None:
@@ -4410,7 +4697,25 @@ class SmartboardCanvas(QWidget):
                 self.hud_mode == DrawingHudMode.HOVER and pose_tag in ("INDEX", "HOVER")
             ):
                 self.laser_trail.append((QPointF(bpt.x(), bpt.y()), now_ms))
+            if self.curtain_mode == "SPOTLIGHT":
+                self.spotlight_pos = QPointF(sx, sy)
         self._prev_cursor_pos = old_cursor
+
+        # Gesture-triggered Radial Quick Menu (hold THREE_FINGERS steadily for 220ms)
+        if (
+            hand_present
+            and not suppress_draw
+            and pose_tag == "THREE_FINGERS"
+            and self.hud_mode != DrawingHudMode.DRAWING
+        ):
+            if self._three_finger_hold_start_ms is None:
+                self._three_finger_hold_start_ms = now_ms
+            elif not self._radial_menu_gesture_triggered and (now_ms - self._three_finger_hold_start_ms) >= 220.0:
+                self._radial_menu_gesture_triggered = True
+                self.open_radial_menu_at_cursor()
+        else:
+            self._three_finger_hold_start_ms = None
+            self._radial_menu_gesture_triggered = False
 
         # 1-Hand Pinch Object Grab & Drag (when pinching over an existing CanvasObject)
         is_pinch_active = (
@@ -4523,7 +4828,7 @@ class SmartboardCanvas(QWidget):
             self.live_gesture_hud_text = "🖐 1 Tay: Con Trỏ Chờ (Hover)"
             self.live_gesture_hud_accent = PRIMARY_INDIGO
 
-        if self.live_gesture_hud_text:
+        if self.live_gesture_hud_text and self.show_debug_telemetry:
             has_lr = ("left_hand" in pkt or "right_hand" in pkt) and (
                 pkt.get("left_hand") is not None or pkt.get("right_hand") is not None
             )
@@ -4562,6 +4867,7 @@ class SmartboardCanvas(QWidget):
 
         if upd.action in ("BEGIN_STROKE", "APPEND_POINT", "HOLD_GRACE"):
             if upd.action == "BEGIN_STROKE":
+                self.drawing_activity_changed.emit(True)
                 self.redo_strokes.clear()
                 self._stroke_start_ms = now_ms
                 self._last_motion_ms = now_ms
@@ -4575,10 +4881,13 @@ class SmartboardCanvas(QWidget):
         elif upd.action == "COMMIT_STROKE":
             self.current_stroke = [QPointF(x, y) for (x, y) in upd.committed_points]
             self._finalize_current_stroke(now_ms=now_ms, via_cv=True)
+            self.drawing_activity_changed.emit(False)
         elif upd.action == "CANCEL_STROKE":
             self.current_stroke = []
+            self.drawing_activity_changed.emit(False)
         elif upd.action == "ROLLBACK_LAST_STROKE":
             self.current_stroke = []
+            self.drawing_activity_changed.emit(False)
             if self.strokes:
                 self.strokes.pop()
                 self.shape_toast = None
@@ -4703,6 +5012,33 @@ class SmartboardCanvas(QWidget):
 
         if self.drawing_fsm.hud_mode == DrawingHudMode.LOCKED_COOLDOWN:
             return
+
+        # Answer Curtain / Spotlight direct drag handling (screen space)
+        if event.button() == Qt.LeftButton and self.curtain_mode != "OFF" and not self.transparent_overlay:
+            w_c = max(1.0, float(self.width()))
+            h_c = max(1.0, float(self.height()))
+            if self.curtain_mode == "SPOTLIGHT":
+                self._dragging_curtain = True
+                self.spotlight_pos = pt_screen
+                self.update()
+                return
+            edge_hit = False
+            if self.curtain_mode == "BOTTOM":
+                edge_y = h_c * (1.0 - self.curtain_ratio)
+                edge_hit = abs(pt_screen.y() - edge_y) <= 26.0
+            elif self.curtain_mode == "TOP":
+                edge_y = h_c * self.curtain_ratio
+                edge_hit = abs(pt_screen.y() - edge_y) <= 26.0
+            elif self.curtain_mode == "LEFT":
+                edge_x = w_c * self.curtain_ratio
+                edge_hit = abs(pt_screen.x() - edge_x) <= 26.0
+            elif self.curtain_mode == "RIGHT":
+                edge_x = w_c * (1.0 - self.curtain_ratio)
+                edge_hit = abs(pt_screen.x() - edge_x) <= 26.0
+            if edge_hit:
+                self._dragging_curtain = True
+                self.setCursor(Qt.SizeVerCursor if self.curtain_mode in ("TOP", "BOTTOM") else Qt.SizeHorCursor)
+                return
 
         if event.button() == Qt.RightButton:
             self.pie_menu.open_at(pt_screen, smart_shape_enabled=self.smart_shape_enabled)
@@ -4838,6 +5174,7 @@ class SmartboardCanvas(QWidget):
                 self.laser_trail.append((pt, self._now_ms()))
             else:
                 self.cursor_mode = "DRAWING"
+                self.drawing_activity_changed.emit(True)
                 self.redo_strokes.clear()
                 now_ms = self._now_ms()
                 self._stroke_start_ms = now_ms
@@ -4889,6 +5226,24 @@ class SmartboardCanvas(QWidget):
         if not self.pie_menu.isHidden() and (event.buttons() & Qt.RightButton):
             self.pie_menu.update_pointer(pt_screen)
             return
+
+        if self._dragging_curtain and (event.buttons() & Qt.LeftButton):
+            w_c = max(1.0, float(self.width()))
+            h_c = max(1.0, float(self.height()))
+            if self.curtain_mode == "SPOTLIGHT":
+                self.spotlight_pos = pt_screen
+            elif self.curtain_mode == "BOTTOM":
+                self.curtain_ratio = max(0.06, min(0.94, 1.0 - pt_screen.y() / h_c))
+            elif self.curtain_mode == "TOP":
+                self.curtain_ratio = max(0.06, min(0.94, pt_screen.y() / h_c))
+            elif self.curtain_mode == "LEFT":
+                self.curtain_ratio = max(0.06, min(0.94, pt_screen.x() / w_c))
+            elif self.curtain_mode == "RIGHT":
+                self.curtain_ratio = max(0.06, min(0.94, 1.0 - pt_screen.x() / w_c))
+            self.update()
+            return
+        if self.curtain_mode == "SPOTLIGHT" and not self.transparent_overlay:
+            self.spotlight_pos = pt_screen
 
         # Active Scene Graph Object Interaction (Move / Resize / Rotate / Marquee / Create Shape)
         if self._obj_interaction is not None and (event.buttons() & Qt.LeftButton):
@@ -5062,6 +5417,11 @@ class SmartboardCanvas(QWidget):
         self.update()
 
     def mouseReleaseEvent(self, event) -> None:
+        if self._dragging_curtain:
+            self._dragging_curtain = False
+            self.unsetCursor()
+            self.update()
+            return
         if event.button() == Qt.RightButton and not self.pie_menu.isHidden():
             self.pie_menu.release_and_dismiss(QPointF(event.position()))
             self.update()
@@ -5151,6 +5511,7 @@ class SmartboardCanvas(QWidget):
                 if self.hold_to_snap_350ms:
                     self._hold_snap_ready = (now_ms - self._last_motion_ms) >= 350.0
                 self._finalize_current_stroke(now_ms=now_ms)
+                self.drawing_activity_changed.emit(False)
         self.cursor_mode = (
             "LOCKED_COOLDOWN"
             if self.drawing_fsm.hud_mode == DrawingHudMode.LOCKED_COOLDOWN
@@ -5196,10 +5557,23 @@ class SmartboardCanvas(QWidget):
                 self._lasso_dwell_ready = False
                 return
 
-            smooth_raw_xy = normalize_handwriting_stroke(raw_xy, corner_angle_deg=38.0, resample_step_px=3.0)
-            raw_qpts = [QPointF(x, y) for (x, y) in (smooth_raw_xy if len(smooth_raw_xy) >= 2 else raw_xy)]
-
             is_hi = self.active_tool == "HIGHLIGHTER"
+            stroke_thick = max(18, int(self.pen_thickness * 4)) if is_hi else self.pen_thickness
+            if not is_hi and len(raw_xy) >= 3:
+                smart_pts, smart_widths = apply_smart_ink_4tier(
+                    raw_xy,
+                    base_thickness=float(stroke_thick),
+                    deadzone_px=1.6,
+                    rdp_epsilon=1.1,
+                    corner_angle_deg=38.0,
+                    subdivisions=4,
+                )
+            else:
+                smart_pts = normalize_handwriting_stroke(raw_xy, corner_angle_deg=38.0, resample_step_px=3.0)
+                smart_widths = []
+            raw_qpts = [QPointF(x, y) for (x, y) in (smart_pts if len(smart_pts) >= 2 else raw_xy)]
+            calligraphy_widths = list(smart_widths) if (not is_hi and len(smart_widths) == len(raw_qpts)) else []
+
             if via_cv and self.active_modifier_mode == "LINE_LOCK" and not is_hi and len(raw_xy) >= 2:
                 line_len = math.hypot(raw_xy[-1][0] - raw_xy[0][0], raw_xy[-1][1] - raw_xy[0][1])
                 line_n = max(2, min(128, int(round(line_len / 12.0)) + 1))
@@ -5235,7 +5609,6 @@ class SmartboardCanvas(QWidget):
             stroke_col = QColor(self.highlighter_color if is_hi else self.ink_color)
             if is_hi and stroke_col.alpha() > 120:
                 stroke_col.setAlpha(96)
-            stroke_thick = max(18, int(self.pen_thickness * 4)) if is_hi else self.pen_thickness
 
             sc = self._sync_legacy_into_scene()
             raw_xy_smooth = [(p.x(), p.y()) for p in raw_qpts]
@@ -5256,6 +5629,7 @@ class SmartboardCanvas(QWidget):
                 layer=self.current_slide_idx,
                 points=raw_xy_smooth,
                 raw_points=list(raw_xy_smooth),
+                widths=calligraphy_widths,
                 color=stroke_col.name(QColor.HexArgb),
                 thickness=float(stroke_thick),
                 is_highlighter=is_hi,
@@ -5272,6 +5646,7 @@ class SmartboardCanvas(QWidget):
                 new_obj.obj_type = "shape"
                 new_obj.x, new_obj.y, new_obj.w, new_obj.h = fx, fy, fw, fh
                 new_obj.points = final_xy
+                new_obj.widths = []
                 new_obj.is_beautified = True
                 new_obj.shape_type = shape_type
                 new_obj.shape_label_vi = shape_label_vi
@@ -5296,8 +5671,10 @@ class SmartboardCanvas(QWidget):
 
     def _erase_at(self, pt: QPointF, radius: float) -> None:
         sc = self._sync_legacy_into_scene()
+        # O(log N) Rust Quadtree spatial candidate lookup — stays < 0.2ms even with 5,000+ strokes
+        candidates = sc.query_eraser_candidates(pt.x(), pt.y(), radius + 34.0)
         removed_ids: List[str] = []
-        for obj in sc.objects:
+        for obj in candidates:
             if obj.locked:
                 continue
             if obj.obj_type in ("stroke", "shape"):
@@ -5312,6 +5689,7 @@ class SmartboardCanvas(QWidget):
             rem = set(removed_ids)
             sc.objects = [o for o in sc.objects if o.id not in rem]
             sc.selected_ids = [oid for oid in sc.selected_ids if oid not in rem]
+            sc.mark_spatial_dirty()
             self._sync_scene_to_legacy()
             self._bump_scene()
 
@@ -5663,32 +6041,93 @@ class SmartboardCanvas(QWidget):
         return QPointF(lx, ly)
 
     def _paint_static_scene(self, painter: QPainter) -> bool:
-        """Render background, grid, slide, committed strokes & math annotations cleanly."""
+        """Render background (6 teaching modes or transparent desktop overlay), slide, committed strokes & annotations."""
         has_active_reveal = False
-        bg_col = QColor(BG_DARK if self.dark_mode else "#F8FAFC")
-        painter.fillRect(self.rect(), bg_col)
+        bg_mode = self.board_bg_mode
+        if self.transparent_overlay:
+            painter.setCompositionMode(QPainter.CompositionMode_Source)
+            painter.fillRect(self.rect(), Qt.transparent)
+            painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        else:
+            bg_palette = {
+                "dark": QColor(BG_DARK),
+                "white": QColor("#F8FAFC"),
+                "greenboard": QColor("#0F3D2E"),
+                "lined": QColor("#FFFDF7"),
+                "grid": QColor("#F8FAFC"),
+                "dot_grid": QColor("#F8FAFC"),
+                "axes": QColor("#F8FAFC"),
+            }
+            bg_col = bg_palette.get(bg_mode, QColor(BG_DARK if self.dark_mode else "#F8FAFC"))
+            painter.fillRect(self.rect(), bg_col)
 
         z = max(0.20, float(self.zoom_scale))
         painter.save()
         painter.translate(self.pan_x, self.pan_y)
         painter.scale(z, z)
 
-        # 1. Single Cached Tileable Caro Grid (mapped into Pan/Zoom board viewport)
-        if self.grid_enabled:
-            step = 24
-            tile_sz = step * 5
-            bx0 = int(math.floor((-self.pan_x / z) / tile_sz)) * tile_sz - tile_sz
-            bx1 = int(math.ceil((self.width() - self.pan_x) / z)) + tile_sz * 2
-            by0 = int(math.floor((-self.pan_y / z) / tile_sz)) * tile_sz - tile_sz
-            by1 = int(math.ceil((self.height() - self.pan_y) / z)) + tile_sz * 2
-            tile_pm = self._get_grid_tile_pixmap(z)
-            painter.drawTiledPixmap(QRectF(bx0, by0, bx1 - bx0, by1 - by0), tile_pm)
+        # 1. Teaching Board Background Pattern (hidden in Transparent Desktop Overlay mode)
+        if not self.transparent_overlay:
+            bx0 = int(math.floor((-self.pan_x / z) / 120.0)) * 120 - 120
+            bx1 = int(math.ceil((self.width() - self.pan_x) / z)) + 240
+            by0 = int(math.floor((-self.pan_y / z) / 120.0)) * 120 - 120
+            by1 = int(math.ceil((self.height() - self.pan_y) / z)) + 240
+            inv_w = max(0.5, 1.0 / z)
+
+            if bg_mode == "lined":
+                step_l = 36
+                painter.setPen(QPen(QColor(59, 130, 246, 72), inv_w))
+                y_start = int(math.floor(by0 / step_l)) * step_l
+                for yy in range(y_start, by1, step_l):
+                    painter.drawLine(bx0, yy, bx1, yy)
+                painter.setPen(QPen(QColor(239, 68, 68, 105), 1.4 * inv_w))
+                painter.drawLine(88, by0, 88, by1)
+            elif bg_mode == "dot_grid":
+                step_d = 28
+                painter.setBrush(QBrush(QColor(100, 116, 139, 130)))
+                painter.setPen(Qt.NoPen)
+                xs_d = int(math.floor(bx0 / step_d)) * step_d
+                ys_d = int(math.floor(by0 / step_d)) * step_d
+                rad_d = max(1.1, 1.4 * inv_w)
+                for yy in range(ys_d, by1, step_d):
+                    for xx in range(xs_d, bx1, step_d):
+                        painter.drawEllipse(QPointF(xx, yy), rad_d, rad_d)
+            elif bg_mode == "axes":
+                tile_pm = self._get_grid_tile_pixmap(z)
+                painter.drawTiledPixmap(QRectF(bx0, by0, bx1 - bx0, by1 - by0), tile_pm)
+                ox = round((self.width() * 0.5) / 24.0) * 24.0
+                oy = round((self.height() * 0.5) / 24.0) * 24.0
+                painter.setPen(QPen(QColor("#0F172A"), 2.0 * inv_w))
+                painter.drawLine(QPointF(bx0, oy), QPointF(bx1, oy))
+                painter.drawLine(QPointF(ox, by0), QPointF(ox, by1))
+                # Axis ticks every 48px
+                tick_sz = 5.0 * inv_w
+                for dx_t in range(-20, 21):
+                    if dx_t == 0:
+                        continue
+                    tx = ox + dx_t * 48.0
+                    if bx0 <= tx <= bx1:
+                        painter.drawLine(QPointF(tx, oy - tick_sz), QPointF(tx, oy + tick_sz))
+                for dy_t in range(-15, 16):
+                    if dy_t == 0:
+                        continue
+                    ty = oy + dy_t * 48.0
+                    if by0 <= ty <= by1:
+                        painter.drawLine(QPointF(ox - tick_sz, ty), QPointF(ox + tick_sz, ty))
+                painter.setFont(QFont("Segoe UI", max(10, int(round(12 * inv_w))), QFont.Bold))
+                painter.drawText(QPointF(ox + 8.0 * inv_w, oy + 18.0 * inv_w), "O")
+                painter.drawText(QPointF(min(bx1 - 24.0, ox + self.width() * 0.44), oy - 10.0 * inv_w), "x")
+                painter.drawText(QPointF(ox + 10.0 * inv_w, max(by0 + 24.0, oy - self.height() * 0.42)), "y")
+            elif bg_mode == "grid" or self.grid_enabled:
+                tile_pm = self._get_grid_tile_pixmap(z)
+                painter.drawTiledPixmap(QRectF(bx0, by0, bx1 - bx0, by1 - by0), tile_pm)
 
         # 2 & 3. Slide / Document Rendering & Committed Strokes (Continuous Scroll vs Single-Page)
         now_ms = self._now_ms()
         rendered_continuous = False
         if (
-            self.continuous_scroll_mode
+            not self.transparent_overlay
+            and self.continuous_scroll_mode
             and self.slide_visible
             and self.lecture_doc is not None
             and self.lecture_doc.page_count > 0
@@ -5767,7 +6206,7 @@ class SmartboardCanvas(QWidget):
                         painter.setFont(QFont("Segoe UI", max(10, int(ann.get("font_size") or 13)), QFont.Bold))
                         painter.drawText(box.adjusted(8.0, 4.0, -8.0, -4.0), Qt.AlignVCenter | Qt.AlignLeft, str(ann.get("text") or ""))
 
-        if not rendered_continuous and self.slide_visible and self.slides and 0 <= self.current_slide_idx < len(self.slides):
+        if not self.transparent_overlay and not rendered_continuous and self.slide_visible and self.slides and 0 <= self.current_slide_idx < len(self.slides):
             slide = self.slides[self.current_slide_idx]
             is_tut = bool(slide.get("is_tutorial", False))
             s_rect = self._compute_active_slide_rect()
@@ -5879,22 +6318,41 @@ class SmartboardCanvas(QWidget):
                             col = QColor(NEON_CYAN)
                         if obj.is_highlighter and col.alpha() > 120:
                             col.setAlpha(96)
-                        pen = QPen(
-                            col,
-                            obj.thickness,
-                            Qt.SolidLine,
-                            Qt.FlatCap if obj.is_highlighter else Qt.RoundCap,
-                            Qt.RoundJoin,
-                        )
-                        painter.setPen(pen)
-                        if obj.fill_color:
-                            painter.setBrush(QBrush(QColor(obj.fill_color)))
-                        else:
+                        if (
+                            obj.obj_type == "stroke"
+                            and not obj.is_highlighter
+                            and not obj.fill_color
+                            and len(obj.widths) == len(obj.points)
+                            and len(obj.points) >= 3
+                        ):
+                            # Dynamic Calligraphy variable stroke widths (baked into backing pixmap -> zero FPS cost!)
                             painter.setBrush(Qt.NoBrush)
-                        path = QPainterPath(QPointF(obj.points[0][0], obj.points[0][1]))
-                        for px, py in obj.points[1:]:
-                            path.lineTo(QPointF(px, py))
-                        painter.drawPath(path)
+                            pts_l = obj.points
+                            w_l = obj.widths
+                            for si in range(len(pts_l) - 1):
+                                w_seg = max(1.0, 0.5 * (w_l[si] + w_l[si + 1]))
+                                painter.setPen(QPen(col, w_seg, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                                painter.drawLine(
+                                    QPointF(pts_l[si][0], pts_l[si][1]),
+                                    QPointF(pts_l[si + 1][0], pts_l[si + 1][1]),
+                                )
+                        else:
+                            pen = QPen(
+                                col,
+                                obj.thickness,
+                                Qt.SolidLine,
+                                Qt.FlatCap if obj.is_highlighter else Qt.RoundCap,
+                                Qt.RoundJoin,
+                            )
+                            painter.setPen(pen)
+                            if obj.fill_color:
+                                painter.setBrush(QBrush(QColor(obj.fill_color)))
+                            else:
+                                painter.setBrush(Qt.NoBrush)
+                            path = QPainterPath(QPointF(obj.points[0][0], obj.points[0][1]))
+                            for px, py in obj.points[1:]:
+                                path.lineTo(QPointF(px, py))
+                            painter.drawPath(path)
                 elif obj.obj_type == "sticky":
                     box = QRectF(obj.x, obj.y, obj.w, obj.h)
                     bg = QColor(obj.bg_color or "#FEF08A")
@@ -6012,6 +6470,8 @@ class SmartboardCanvas(QWidget):
             self.width(),
             self.height(),
             self.dark_mode,
+            self.board_bg_mode,
+            self.transparent_overlay,
             self.grid_enabled,
             self.slide_visible,
             self.current_slide_idx,
@@ -6027,6 +6487,8 @@ class SmartboardCanvas(QWidget):
             or self._dirty_tracker.needs_rebuild(scene_key)
         ):
             pm = QPixmap(max(1, self.width()), max(1, self.height()))
+            if self.transparent_overlay:
+                pm.fill(Qt.transparent)
             bg_p = QPainter(pm)
             bg_p.setRenderHint(QPainter.Antialiasing)
             still_anim = self._paint_static_scene(bg_p)
@@ -6081,17 +6543,26 @@ class SmartboardCanvas(QWidget):
                     path.lineTo(p)
                 painter.drawPath(path)
 
-        # Fading red laser pointer trail
+        # Fading classroom laser pointer trail (1.5s smooth glow fade)
         now_ms = self._now_ms()
-        while self.laser_trail and (now_ms - self.laser_trail[0][1]) > 450.0:
+        laser_ttl_ms = 1500.0
+        while self.laser_trail and (now_ms - self.laser_trail[0][1]) > laser_ttl_ms:
             self.laser_trail.popleft()
         if len(self.laser_trail) >= 2:
             pts_t = list(self.laser_trail)
             for idx in range(len(pts_t) - 1):
                 p0, _ = pts_t[idx]
                 p1, t1 = pts_t[idx + 1]
-                fade = max(0.05, min(1.0, 1.0 - (now_ms - t1) / 450.0))
-                painter.setPen(QPen(QColor(244, 63, 94, int(210 * fade)), max(2.0, 6.0 * fade) / z, Qt.SolidLine, Qt.RoundCap))
+                fade = max(0.04, min(1.0, 1.0 - (now_ms - t1) / laser_ttl_ms))
+                # Soft red outer halo
+                painter.setPen(
+                    QPen(QColor(244, 63, 94, int(115 * fade)), max(4.0, 12.0 * fade) / z, Qt.SolidLine, Qt.RoundCap)
+                )
+                painter.drawLine(p0, p1)
+                # Crisp glowing inner core
+                painter.setPen(
+                    QPen(QColor(255, 228, 230, int(235 * fade)), max(1.8, 4.5 * fade) / z, Qt.SolidLine, Qt.RoundCap)
+                )
                 painter.drawLine(p0, p1)
             QTimer.singleShot(25, self.update)
 
@@ -6125,6 +6596,50 @@ class SmartboardCanvas(QWidget):
             painter.setPen(QPen(QColor(ALERT_ROSE), 2.0 / z))
             painter.drawRoundedRect(sel_rect, 8.0, 8.0)
         painter.restore()
+
+        # 4B. Classroom Answer Curtain / Spotlight Shade Overlay
+        if self.curtain_mode != "OFF" and not self.transparent_overlay:
+            cw_f = float(self.width())
+            ch_f = float(self.height())
+            if self.curtain_mode == "SPOTLIGHT":
+                full_path = QPainterPath()
+                full_path.addRect(QRectF(0.0, 0.0, cw_f, ch_f))
+                hole = QPainterPath()
+                hole.addEllipse(self.spotlight_pos, self.spotlight_radius, self.spotlight_radius)
+                mask_path = full_path.subtracted(hole)
+                painter.setBrush(QBrush(QColor(5, 10, 22, 215)))
+                painter.setPen(Qt.NoPen)
+                painter.drawPath(mask_path)
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(QColor(NEON_CYAN), 2.2))
+                painter.drawEllipse(self.spotlight_pos, self.spotlight_radius, self.spotlight_radius)
+            else:
+                if self.curtain_mode == "BOTTOM":
+                    ey = ch_f * (1.0 - self.curtain_ratio)
+                    shade_r = QRectF(0.0, ey, cw_f, ch_f - ey)
+                    handle_r = QRectF(cw_f * 0.5 - 88.0, ey - 13.0, 176.0, 26.0)
+                elif self.curtain_mode == "TOP":
+                    ey = ch_f * self.curtain_ratio
+                    shade_r = QRectF(0.0, 0.0, cw_f, ey)
+                    handle_r = QRectF(cw_f * 0.5 - 88.0, ey - 13.0, 176.0, 26.0)
+                elif self.curtain_mode == "LEFT":
+                    ex = cw_f * self.curtain_ratio
+                    shade_r = QRectF(0.0, 0.0, ex, ch_f)
+                    handle_r = QRectF(ex - 16.0, ch_f * 0.5 - 48.0, 32.0, 96.0)
+                else:  # RIGHT
+                    ex = cw_f * (1.0 - self.curtain_ratio)
+                    shade_r = QRectF(ex, 0.0, cw_f - ex, ch_f)
+                    handle_r = QRectF(ex - 16.0, ch_f * 0.5 - 48.0, 32.0, 96.0)
+                painter.setBrush(QBrush(QColor(15, 23, 42, 244)))
+                painter.setPen(QPen(QColor(NEON_CYAN), 2.0))
+                painter.drawRect(shade_r)
+                painter.setBrush(QBrush(QColor(PRIMARY_INDIGO)))
+                painter.setPen(QPen(QColor(NEON_CYAN), 1.6))
+                painter.drawRoundedRect(handle_r, 12.0, 12.0)
+                painter.setPen(QColor(TEXT_LIGHT))
+                painter.setFont(QFont("Segoe UI", 9, QFont.Bold))
+                lbl_h = "☰ Kéo mở đáp án" if self.curtain_mode in ("TOP", "BOTTOM") else "⋮"
+                painter.drawText(handle_r, Qt.AlignCenter, lbl_h)
 
         # 5. Floating Auto-Shape Beautify Toast ("Đã chuẩn hóa: ... • [Hoàn tác về nét gốc]")
         self.toast_revert_rect = None
@@ -6244,7 +6759,7 @@ class SmartboardCanvas(QWidget):
 class AboutBrandDialog(QDialog):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Giới thiệu — AirTeach AI (DNT - Victer)")
+        self.setWindowTitle("Giới thiệu — AirTeach AI")
         self.setFixedWidth(480)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
@@ -6253,9 +6768,9 @@ class AboutBrandDialog(QDialog):
         top = QHBoxLayout()
         top.addWidget(make_brand_logo_widget(64))
         info = QVBoxLayout()
-        t = QLabel("AirTeach AI — DNT - Victer")
+        t = QLabel("AirTeach AI")
         t.setStyleSheet(f"color: {TEXT_LIGHT}; font-size: 18px; font-weight: 800;")
-        s = QLabel("Nền tảng Giảng dạy Không chạm • Thị giác Máy tính & AI")
+        s = QLabel("Phần mềm Bảng Giảng Dạy Không Chạm & Trợ Lý AI")
         s.setStyleSheet(f"color: {SECONDARY_TEAL}; font-size: 12px; font-weight: 600;")
         info.addWidget(t)
         info.addWidget(s)
@@ -6263,12 +6778,11 @@ class AboutBrandDialog(QDialog):
         layout.addLayout(top)
 
         desc = QLabel(
-            "• Nhận diện 2 Bàn Tay 3D Fail-Open + ROI 256x256 (0.3m–3m) + One-Euro Smoothing.\n"
-            "• Phối hợp 2 tay (Dual-Pinch Zoom, Dual-Palm Pan, Tay phụ đổi công cụ/Undo).\n"
-            "• Face ID 5-điểm Affine 112x112 (ArcFace 512-D) & bảo mật PIN PBKDF2 cục bộ.\n"
-            "• Máy trạng thái vẽ 4 tầng (Schmitt <0.28 / >0.40, vẽ 1 ngón, cắt đuôi 105ms).\n"
-            "• Chuẩn hóa hình học lai: PCA + FitEllipse + ApproxPolyDP + $1/$P + Catmull-Rom.\n"
-            "• Agent Bảng trắng JSON [0..1000] & Gemini API bền bỉ ngoại tuyến."
+            "• Viết bảng và điều khiển không chạm mượt mà 60FPS bằng cử chỉ 1 tay và 2 tay.\n"
+            "• Chữ viết tay thanh đậm tự nhiên, nắn hình học thông minh và 7 mẫu nền bảng dạy học.\n"
+            "• Trình chiếu mượt PDF, PowerPoint, Word, Ảnh và xuất bài giảng kèm chú thích ra PDF.\n"
+            "• Chế độ Bảng trong suốt đè ứng dụng, Con trỏ Laser tự tan và Rèm che đáp án tương tác.\n"
+            "• Trợ lý sư phạm Hybrid AI: chạy Local AI ngoại tuyến 100% hoặc kết hợp Gemini Cloud."
         )
         desc.setWordWrap(True)
         desc.setStyleSheet(f"color: {TEXT_LIGHT}; font-size: 12px; line-height: 1.45;")
@@ -6378,7 +6892,7 @@ class ApiKeyOnboardingDialog(QDialog):
 class AirTeachMainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("AirTeach AI — Clean Studio Smartboard (DNT - Victer)")
+        self.setWindowTitle("AirTeach AI — Bảng Giảng Dạy Thông Minh")
         if APP_LOGO_ICO.exists():
             self.setWindowIcon(QIcon(str(APP_LOGO_ICO)))
         self.resize(1400, 820)
@@ -6389,6 +6903,7 @@ class AirTeachMainWindow(QMainWindow):
         self.gemini_conn_status: ApiConnectionStatus = ApiConnectionStatus.UNCONFIGURED
         self.perf_pipeline = PerformancePipeline()
         self.local_ai_manager = LocalAIManager()
+        self.session_store = WhiteboardSessionStore()
         self.gemini_worker: Optional[GeminiVisionWorker] = None
         self.hybrid_worker: Optional[HybridAiWorker] = None
         self.discovery_worker: Optional[LocalDiscoveryWorker] = None
@@ -6398,11 +6913,16 @@ class AirTeachMainWindow(QMainWindow):
         self.warmup_worker: Optional[EngineWarmupWorker] = None
         self.active_gguf_path: str = ""
         self.preferred_cloud_model: str = ""
+        self.pointer_sensitivity: float = 1.0
+        self.auto_hide_toolbar: bool = False
+        self.board_bg_mode: str = "dark"
+        self.transparent_overlay_active: bool = False
+        self._saved_overlay_state: Dict[str, Any] = {}
         self._pending_attachment: Optional[ParsedAttachment] = None
         self.spotlight_overlay: Optional[SpotlightTourOverlay] = None
         self._stream_last_render_t: float = 0.0
         self._load_persisted_local_ai_settings()
-        self.dark_mode: bool = True
+        self.dark_mode: bool = self.board_bg_mode in ("dark", "greenboard")
         self.chat_history: List[Dict[str, str]] = []
         self.last_ai_raw_text: str = ""
         self._stream_raw_accum: str = ""
@@ -6419,8 +6939,10 @@ class AirTeachMainWindow(QMainWindow):
         self._shutting_down: bool = False
 
         self.cam_worker = CameraHandWorker(0)
+        self.cam_worker.set_pointer_sensitivity(self.pointer_sensitivity)
         self.cam_worker.frame_ready.connect(self._on_camera_packet)
         self.cam_worker.calibration_done.connect(self._on_calibration_done)
+        self.cam_worker.calibration_progress.connect(self._on_calibration_progress)
 
         self.stack = QStackedWidget()
         self.setCentralWidget(self.stack)
@@ -6474,6 +6996,22 @@ class AirTeachMainWindow(QMainWindow):
         self.shape_tool_shortcut.activated.connect(lambda: self._on_hotkey_tool("SHAPE"))
         self.guide_shortcut = QShortcut(QKeySequence(Qt.Key_F1), self)
         self.guide_shortcut.activated.connect(self._on_show_user_guide)
+        self.overlay_shortcut = QShortcut(QKeySequence("Ctrl+Shift+O"), self)
+        self.overlay_shortcut.activated.connect(self._on_toggle_transparent_overlay)
+        self.curtain_shortcut = QShortcut(QKeySequence("Ctrl+Shift+C"), self)
+        self.curtain_shortcut.activated.connect(self._on_cycle_curtain_mode)
+
+        self._autohide_restore_timer = QTimer(self)
+        self._autohide_restore_timer.setSingleShot(True)
+        self._autohide_restore_timer.timeout.connect(self._restore_autohide_toolbars)
+
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.timeout.connect(self._on_autosave_tick)
+        self._autosave_timer.start(15000)
+
+        if self.board_bg_mode != "dark":
+            self.canvas.set_board_bg_mode(self.board_bg_mode)
+        self._refresh_status_pill()
 
         self.stack.currentChanged.connect(lambda idx: self.cam_worker.set_auth_mode(idx == 0))
         self.stack.setCurrentIndex(0)
@@ -6527,6 +7065,15 @@ class AirTeachMainWindow(QMainWindow):
             self.active_gguf_path = gp
             self.local_ai_manager.set_gguf_model(gp)
         self.preferred_cloud_model = str(cfg.get("gemini_model_id") or "").strip()
+        try:
+            sens = float(cfg.get("pointer_sensitivity") or 1.0)
+            self.pointer_sensitivity = max(0.6, min(1.5, sens))
+        except (TypeError, ValueError):
+            self.pointer_sensitivity = 1.0
+        self.auto_hide_toolbar = str(cfg.get("auto_hide_toolbar", "")).lower() in ("true", "1")
+        bg = str(cfg.get("board_bg_mode") or "dark").strip().lower()
+        if bg in ("dark", "white", "greenboard", "lined", "grid", "dot_grid", "axes"):
+            self.board_bg_mode = bg
 
     def eventFilter(self, watched, event) -> bool:
         from PySide6.QtCore import QEvent
@@ -6638,6 +7185,9 @@ class AirTeachMainWindow(QMainWindow):
         doc_menu.addSeparator()
         doc_menu.addAction("💾 Xuất Bài Giảng Đã Chú Thích (.PDF)", self._on_export_annotated_pdf)
         doc_menu.addAction("🖼 Xuất Toàn Bộ Trang Kèm Chú Thích Ra Ảnh (.PNG)", self._on_export_annotated_pngs)
+        doc_menu.addSeparator()
+        doc_menu.addAction("📌 Lưu Phiên Bảng Hiện Tại", self.save_current_session)
+        doc_menu.addAction("♻ Khôi Phục Phiên Bảng Gần Nhất", self.restore_last_session)
         doc_menu_btn.setMenu(doc_menu)
         h_layout.addWidget(doc_menu_btn)
 
@@ -6805,11 +7355,42 @@ class AirTeachMainWindow(QMainWindow):
             f"QMenu::item {{ padding: 6px 14px; border-radius: 5px; }}"
             f"QMenu::item:selected {{ background: {PRIMARY_INDIGO}; }}"
         )
-        gear_menu.addAction("🧪 Phòng Thử Cử Chỉ Trực Tiếp (Gesture Sandbox)", lambda: self._on_show_user_guide(4))
-        gear_menu.addAction("🔦 Hướng Dẫn Tương Tác Spotlight (6 Bước)", self._on_show_onboarding_tour)
+        gear_menu.addAction("🪟 Chế Độ Bảng Trong Suốt Đè Ứng Dụng (Ctrl+Shift+O)", self._on_toggle_transparent_overlay)
+
+        bg_submenu = gear_menu.addMenu("🎨 Nền Bảng Giảng Dạy")
+        for bg_id, bg_label in SmartboardCanvas.BOARD_BG_MODES:
+            bg_submenu.addAction(bg_label, lambda m=bg_id: self._on_select_board_bg(m))
+
+        curtain_submenu = gear_menu.addMenu("🎭 Rèm Che Đáp Án & Spotlight")
+        for c_id, c_label in (
+            ("OFF", "Tắt rèm che"),
+            ("BOTTOM", "Rèm che từ dưới lên"),
+            ("TOP", "Rèm che từ trên xuống"),
+            ("LEFT", "Rèm che từ trái sang"),
+            ("RIGHT", "Rèm che từ phải sang"),
+            ("SPOTLIGHT", "Đèn chiếu trọng tâm (Spotlight)"),
+        ):
+            curtain_submenu.addAction(c_label, lambda cm=c_id: self.canvas.set_curtain_mode(cm))
+
+        gear_menu.addAction("🎯 Hiệu Chuẩn Nhanh 3 Giây (Ánh sáng & Tay)", self._on_quick_calibration_3s)
+        self._act_auto_hide = gear_menu.addAction("✨ Tự Động Ẩn Thanh Công Cụ Khi Viết")
+        self._act_auto_hide.setCheckable(True)
+        self._act_auto_hide.setChecked(bool(self.auto_hide_toolbar))
+        self._act_auto_hide.toggled.connect(self._on_toggle_auto_hide_toolbar)
+
         gear_menu.addSeparator()
+        gear_menu.addAction("🔦 Hướng Dẫn Tương Tác Spotlight (6 Bước)", self._on_show_onboarding_tour)
         gear_menu.addAction("Bật/Tắt Lưới Caro", self._on_toggle_grid)
         gear_menu.addAction("Đổi Giao Diện Sáng / Tối", self._on_toggle_theme)
+
+        adv_submenu = gear_menu.addMenu("🔧 Cài Đặt Nâng Cao")
+        self._act_tech_diag = adv_submenu.addAction("📊 Chẩn Đoán Kỹ Thuật (FPS & Thông Số CV)")
+        self._act_tech_diag.setCheckable(True)
+        self._act_tech_diag.setChecked(bool(self.cam_worker.debug_hud_enabled))
+        self._act_tech_diag.triggered.connect(self._on_toggle_vision_debug_hud)
+        adv_submenu.addAction("🧪 Phòng Thử Cử Chỉ Trực Tiếp", lambda: self._on_show_user_guide(4))
+
+        gear_menu.addSeparator()
         gear_menu.addAction("Giới Thiệu AirTeach AI", self._on_show_about)
         gear_menu.addSeparator()
         gear_menu.addAction("Đăng Xuất", self._on_logout)
@@ -6856,7 +7437,7 @@ class AirTeachMainWindow(QMainWindow):
         )
         l_layout.addWidget(self.hand_status_lbl)
 
-        self.telemetry_lbl = QLabel("Ánh sáng: -- | Độ nét: -- | FPS: --")
+        self.telemetry_lbl = QLabel("Ánh sáng ổn định • Camera sẵn sàng")
         self.telemetry_lbl.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px; font-weight: 600;")
         l_layout.addWidget(self.telemetry_lbl)
 
@@ -6887,14 +7468,39 @@ class AirTeachMainWindow(QMainWindow):
         self.hd_cam_chk.toggled.connect(self._on_toggle_hd_camera)
         cam_opt_row.addWidget(self.hd_cam_chk)
 
-        self.debug_hud_btn = QPushButton("Debug")
+        self.debug_hud_btn = QPushButton("Chẩn đoán")
         self.debug_hud_btn.setCheckable(True)
         self.debug_hud_btn.setChecked(bool(self.cam_worker.debug_hud_enabled))
         self.debug_hud_btn.setFixedHeight(24)
-        self.debug_hud_btn.setToolTip("Bật/tắt Vision Debug HUD (Ctrl+Shift+D)")
+        self.debug_hud_btn.setToolTip("Bật/tắt chế độ Chẩn đoán kỹ thuật (Ctrl+Shift+D)")
         self.debug_hud_btn.clicked.connect(self._on_toggle_vision_debug_hud)
         cam_opt_row.addWidget(self.debug_hud_btn)
         l_layout.addLayout(cam_opt_row)
+
+        # Pointer Sensitivity Slider (0.6x - 1.5x) & 3-Second Quick Calibration
+        sens_row = QHBoxLayout()
+        sens_row.setSpacing(5)
+        sens_title = QLabel("Độ nhạy tay:")
+        sens_title.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px; font-weight: 600;")
+        sens_row.addWidget(sens_title)
+        self.sensitivity_slider = QSlider(Qt.Horizontal)
+        self.sensitivity_slider.setRange(60, 150)
+        self.sensitivity_slider.setValue(int(round(self.pointer_sensitivity * 100)))
+        self.sensitivity_slider.setToolTip("Điều chỉnh độ nhạy con trỏ tay từ 0.6x đến 1.5x (mặc định 1.0x)")
+        self.sensitivity_slider.valueChanged.connect(self._on_pointer_sensitivity_changed)
+        sens_row.addWidget(self.sensitivity_slider, stretch=1)
+        self.sensitivity_val_lbl = QLabel(f"{self.pointer_sensitivity:.1f}x")
+        self.sensitivity_val_lbl.setFixedWidth(30)
+        self.sensitivity_val_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.sensitivity_val_lbl.setStyleSheet(f"color: {NEON_CYAN}; font-size: 11px; font-weight: 700;")
+        sens_row.addWidget(self.sensitivity_val_lbl)
+        l_layout.addLayout(sens_row)
+
+        self.quick_calib_btn = QPushButton("🎯 Hiệu chuẩn nhanh 3 giây")
+        self.quick_calib_btn.setFixedHeight(26)
+        self.quick_calib_btn.setToolTip("Tự động cân bằng ánh sáng lớp học & tầm với tay trong 3 giây")
+        self.quick_calib_btn.clicked.connect(self._on_quick_calibration_3s)
+        l_layout.addWidget(self.quick_calib_btn)
 
         cv_failopen_row = QHBoxLayout()
         cv_failopen_row.setSpacing(6)
@@ -6998,10 +7604,45 @@ class AirTeachMainWindow(QMainWindow):
         self.canvas.file_dropped.connect(self._import_document_async)
         self.canvas.pie_tool_selected.connect(self._on_canvas_pie_tool_selected)
         self.canvas.guide_requested.connect(self._on_show_user_guide)
-        self.canvas.mini_hud.calibrate_clicked.connect(self._on_auto_calibrate)
+        self.canvas.drawing_activity_changed.connect(self._on_drawing_activity_changed)
+        self.canvas.mini_hud.calibrate_clicked.connect(self._on_quick_calibration_3s)
         self.canvas.mini_hud.gesture_map_clicked.connect(self._on_show_gesture_cheat_sheet)
         self.canvas.mini_hud.close_clicked.connect(lambda: self._set_mini_hud_visible(False))
         center_vbox.addWidget(self.canvas, stretch=1)
+
+        # Compact Floating Toolbar for Transparent Desktop Overlay Mode (hidden in normal Studio mode)
+        self.overlay_exit_bar = QFrame(self.canvas)
+        self.overlay_exit_bar.setStyleSheet(
+            f"QFrame {{ background: rgba(15, 23, 42, 236); border: 1.5px solid {NEON_CYAN}; border-radius: 14px; }}"
+            f"QPushButton {{ background: {SURFACE_DARK}; color: {TEXT_LIGHT}; border: 1px solid {BORDER_SLATE}; "
+            f"border-radius: 7px; padding: 3px 8px; font-size: 11px; font-weight: 700; }}"
+            f"QPushButton:hover {{ border-color: {NEON_CYAN}; }}"
+        )
+        ov_lay = QHBoxLayout(self.overlay_exit_bar)
+        ov_lay.setContentsMargins(8, 5, 8, 5)
+        ov_lay.setSpacing(5)
+        for ov_tid, ov_lbl in (("PEN", "✎ Bút"), ("HIGHLIGHTER", "🖍 Nhớ"), ("LASER", "◉ Laser"), ("ERASER", "⌫ Tẩy")):
+            ob = QPushButton(ov_lbl)
+            ob.setFixedHeight(26)
+            ob.clicked.connect(lambda _=False, t=ov_tid: self._set_tool(t))
+            ov_lay.addWidget(ob)
+        ov_undo = QPushButton("↶")
+        ov_undo.setFixedSize(26, 26)
+        ov_undo.clicked.connect(self._on_hotkey_undo)
+        ov_lay.addWidget(ov_undo)
+        ov_clr = QPushButton("🗑")
+        ov_clr.setFixedSize(26, 26)
+        ov_clr.clicked.connect(self.canvas.clear_slide_ink)
+        ov_lay.addWidget(ov_clr)
+        ov_exit = QPushButton("✕ Thoát Overlay")
+        ov_exit.setFixedHeight(26)
+        ov_exit.setStyleSheet(
+            f"background: {ALERT_ROSE}; color: {TEXT_LIGHT}; border: none; border-radius: 7px; padding: 3px 10px; font-weight: 800;"
+        )
+        ov_exit.clicked.connect(self._on_toggle_transparent_overlay)
+        ov_lay.addWidget(ov_exit)
+        self.overlay_exit_bar.adjustSize()
+        self.overlay_exit_bar.setVisible(False)
 
         self.thumb_strip = SlideThumbnailStrip()
         self.thumb_strip.slide_selected.connect(self._on_jump_to_slide)
@@ -7076,7 +7717,7 @@ class AirTeachMainWindow(QMainWindow):
         input_row.setSpacing(4)
         self.api_key_edit = QLineEdit(self.api_key if self.api_key_state.source == "ui" else "")
         self.api_key_edit.setEchoMode(QLineEdit.Password)
-        self.api_key_edit.setPlaceholderText("1 hoặc nhiều GEMINI_API_KEY (cách nhau dấu phẩy)...")
+        self.api_key_edit.setPlaceholderText("1 hoặc nhiều Gemini API Key (cách nhau dấu ; hoặc ,)...")
         self.show_key_btn = QPushButton("Hiện")
         self.show_key_btn.setFixedWidth(44)
         self.show_key_btn.clicked.connect(self._on_toggle_show_api_key)
@@ -7243,10 +7884,10 @@ class AirTeachMainWindow(QMainWindow):
             f"background: {BG_DARK}; color: {TEXT_LIGHT}; border: 1px solid {BORDER_SLATE}; border-radius: 8px; padding: 8px; font-size: 13px;"
         )
         init_msg = (
-            f"Sẵn sàng hỗ trợ giảng dạy.\n"
-            f"• Nhập lệnh trực tiếp như: **ghi lên bảng hộ tôi 2x + 1 = 3 đi** hoặc **vẽ trục tọa độ** (<5ms).\n"
-            f"• Dùng **Khoanh AI (Lasso)** (phím `L`) để khoanh vùng viết tay → Giải / Viết lên bảng / Làm đẹp LaTeX.\n"
-            f"• Hỗ trợ Local AI (GGUF / Ollama / LM Studio) + {DEFAULT_GEMINI_MODEL} bền bỉ ngoại tuyến."
+            "Sẵn sàng hỗ trợ giảng dạy.\n"
+            "• Nhập lệnh trực tiếp như: **ghi lên bảng hộ tôi 2x + 1 = 3** hoặc **vẽ trục tọa độ**.\n"
+            "• Dùng **Khoanh AI** (phím `L`) để khoanh vùng viết tay → Giải bài / Chữ in LaTeX / Tạo 3 câu trắc nghiệm.\n"
+            "• Hỗ trợ chạy **Local AI ngoại tuyến** và **Gemini Cloud** linh hoạt."
         )
         self.last_ai_raw_text = init_msg
         self.ai_output.setHtml(OutputSanitizer.to_rich_html(init_msg, dark_mode=self.dark_mode))
@@ -7450,6 +8091,19 @@ class AirTeachMainWindow(QMainWindow):
         self._act_hold_snap = more_menu.addAction("⏱ Giữ 350ms mới nắn hình (TẮT)", self._on_toggle_hold_snap)
         self._act_draw_mode = more_menu.addAction("☝️ Vẽ 1 Ngón Trỏ + Chụm (BẬT)", self._on_toggle_draw_mode)
         more_menu.addSeparator()
+        bg_more_sub = more_menu.addMenu("🎨 Nền Bảng Giảng Dạy")
+        for bg_id, bg_label in SmartboardCanvas.BOARD_BG_MODES:
+            bg_more_sub.addAction(bg_label, lambda m=bg_id: self._on_select_board_bg(m))
+        curtain_more_sub = more_menu.addMenu("🎭 Rèm Che Đáp Án / Spotlight")
+        for c_id, c_label in (
+            ("OFF", "Tắt rèm che"),
+            ("BOTTOM", "Rèm từ dưới lên"),
+            ("TOP", "Rèm từ trên xuống"),
+            ("SPOTLIGHT", "Đèn chiếu Spotlight"),
+        ):
+            curtain_more_sub.addAction(c_label, lambda cm=c_id: self.canvas.set_curtain_mode(cm))
+        more_menu.addAction("🪟 Chế Độ Bảng Trong Suốt (Ctrl+Shift+O)", self._on_toggle_transparent_overlay)
+        more_menu.addSeparator()
         more_menu.addAction("📄 Thêm Trang Trắng Mới", lambda: self.canvas.add_blank_page())
         more_menu.addAction("⊡ Vừa Nội Dung (Fit to Content)", self.canvas.fit_to_content)
         more_menu.addAction("🎯 Về 100% (Ctrl+0)", self._on_reset_zoom)
@@ -7548,6 +8202,10 @@ class AirTeachMainWindow(QMainWindow):
     def _on_toggle_vision_debug_hud(self) -> None:
         new_state = not bool(self.cam_worker.debug_hud_enabled)
         self.cam_worker.set_debug_hud(new_state)
+        if hasattr(self, "canvas") and self.canvas is not None:
+            self.canvas.show_debug_telemetry = new_state
+            if hasattr(self.canvas, "mini_hud"):
+                self.canvas.mini_hud.show_debug_telemetry = new_state
         if hasattr(self, "debug_hud_btn"):
             self.debug_hud_btn.blockSignals(True)
             self.debug_hud_btn.setChecked(new_state)
@@ -7557,8 +8215,171 @@ class AirTeachMainWindow(QMainWindow):
                 if new_state
                 else ""
             )
+        if hasattr(self, "_act_tech_diag"):
+            self._act_tech_diag.blockSignals(True)
+            self._act_tech_diag.setChecked(new_state)
+            self._act_tech_diag.blockSignals(False)
         if hasattr(self, "vision_debug_lbl"):
             self.vision_debug_lbl.setVisible(new_state)
+        self._refresh_status_pill()
+
+    def _on_pointer_sensitivity_changed(self, raw_val: int) -> None:
+        sens = max(0.6, min(1.5, float(raw_val) / 100.0))
+        self.pointer_sensitivity = sens
+        self.cam_worker.set_pointer_sensitivity(sens)
+        if hasattr(self, "sensitivity_val_lbl"):
+            self.sensitivity_val_lbl.setText(f"{sens:.1f}x")
+        try:
+            save_ui_api_settings(pointer_sensitivity=round(sens, 2))
+        except Exception as exc:
+            _LOGGER.debug("Cannot persist pointer_sensitivity: %s", exc)
+
+    def _on_quick_calibration_3s(self) -> None:
+        self.cam_worker.request_quick_calibration_3s()
+        if hasattr(self, "canvas"):
+            self.canvas.show_gesture_toast("🎯 Hiệu chuẩn nhanh 3 giây: giữ tay mở trong khung hình...", duration_ms=1500.0)
+        if hasattr(self.canvas, "mini_hud"):
+            self.canvas.mini_hud.info_lbl.setText("Hiệu chuẩn 3 giây...")
+
+    def _on_calibration_progress(self, rem_sec: int, msg: str) -> None:
+        if hasattr(self, "canvas"):
+            self.canvas.show_gesture_toast(f"🎯 {msg}", duration_ms=1100.0)
+        if hasattr(self.canvas, "mini_hud"):
+            self.canvas.mini_hud.info_lbl.setText(msg)
+        if hasattr(self, "hand_status_lbl"):
+            self.hand_status_lbl.setText(msg)
+
+    def _on_select_board_bg(self, mode: str) -> None:
+        self.board_bg_mode = str(mode or "dark").strip().lower()
+        self.canvas.set_board_bg_mode(self.board_bg_mode)
+        self.dark_mode = self.canvas.dark_mode
+        self._apply_theme_styles()
+        try:
+            save_ui_api_settings(board_bg_mode=self.board_bg_mode)
+        except Exception as exc:
+            _LOGGER.debug("Cannot persist board_bg_mode: %s", exc)
+        lbl_map = dict(SmartboardCanvas.BOARD_BG_MODES)
+        self.canvas.show_gesture_toast(f"🎨 Nền bảng: {lbl_map.get(self.board_bg_mode, self.board_bg_mode)}", duration_ms=1100.0)
+
+    def _on_cycle_curtain_mode(self) -> None:
+        order = ("OFF", "BOTTOM", "TOP", "SPOTLIGHT")
+        cur = self.canvas.curtain_mode
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "BOTTOM"
+        self.canvas.set_curtain_mode(nxt)
+
+    def _on_toggle_transparent_overlay(self) -> None:
+        entering = not self.transparent_overlay_active
+        self.transparent_overlay_active = entering
+        if entering:
+            self._saved_overlay_state = {
+                "flags": self.windowFlags(),
+                "geom": self.geometry(),
+                "left_vis": self.left_dock.isVisible(),
+                "right_vis": self.right_dock.isVisible(),
+                "thumb_vis": self.thumb_strip.isVisible(),
+                "mini_vis": self.canvas.mini_hud.isVisible(),
+            }
+            self.header_bar.setVisible(False)
+            self.bottom_bar.setVisible(False)
+            self.left_dock.setVisible(False)
+            self.right_dock.setVisible(False)
+            self.thumb_strip.setVisible(False)
+            self.canvas.mini_hud.setVisible(False)
+            self.canvas.set_transparent_overlay(True)
+            self.setAttribute(Qt.WA_TranslucentBackground, True)
+            self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+            if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+                self.show()
+            else:
+                self.showMaximized()
+            self.overlay_exit_bar.adjustSize()
+            ox = max(12, int((self.canvas.width() - self.overlay_exit_bar.width()) * 0.5))
+            self.overlay_exit_bar.move(ox, 10)
+            self.overlay_exit_bar.setVisible(True)
+            self.overlay_exit_bar.raise_()
+            self.canvas.show_gesture_toast("🪟 Bảng trong suốt: viết / chỉ Laser trực tiếp lên ứng dụng (Ctrl+Shift+O để thoát)", duration_ms=2200.0)
+        else:
+            self.overlay_exit_bar.setVisible(False)
+            self.canvas.set_transparent_overlay(False)
+            self.setAttribute(Qt.WA_TranslucentBackground, False)
+            saved_flags = self._saved_overlay_state.get("flags")
+            if saved_flags is not None:
+                self.setWindowFlags(saved_flags)
+            self.header_bar.setVisible(True)
+            self.bottom_bar.setVisible(True)
+            self.left_dock.setVisible(bool(self._saved_overlay_state.get("left_vis", False)))
+            self.right_dock.setVisible(bool(self._saved_overlay_state.get("right_vis", False)))
+            self.thumb_strip.setVisible(bool(self._saved_overlay_state.get("thumb_vis", False)))
+            self.canvas.mini_hud.setVisible(bool(self._saved_overlay_state.get("mini_vis", True)))
+            if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+                self.show()
+            else:
+                self.showNormal()
+                saved_geom = self._saved_overlay_state.get("geom")
+                if saved_geom is not None:
+                    self.setGeometry(saved_geom)
+            self.canvas._reposition_overlays()
+            self.canvas.show_gesture_toast("✓ Đã trở về chế độ Bảng giảng dạy đầy đủ", duration_ms=1200.0)
+
+    def _on_toggle_auto_hide_toolbar(self, checked: bool) -> None:
+        self.auto_hide_toolbar = bool(checked)
+        if not self.auto_hide_toolbar and not self.transparent_overlay_active:
+            self._autohide_restore_timer.stop()
+            self.header_bar.setVisible(True)
+            self.bottom_bar.setVisible(True)
+        try:
+            save_ui_api_settings(auto_hide_toolbar=self.auto_hide_toolbar)
+        except Exception as exc:
+            _LOGGER.debug("Cannot persist auto_hide_toolbar: %s", exc)
+
+    def _on_drawing_activity_changed(self, is_drawing: bool) -> None:
+        if not self.auto_hide_toolbar or self.transparent_overlay_active:
+            return
+        if is_drawing:
+            self._autohide_restore_timer.stop()
+            self.header_bar.setVisible(False)
+            self.bottom_bar.setVisible(False)
+        else:
+            self._autohide_restore_timer.start(900)
+
+    def _restore_autohide_toolbars(self) -> None:
+        if not self.transparent_overlay_active:
+            self.header_bar.setVisible(True)
+            self.bottom_bar.setVisible(True)
+
+    def _on_autosave_tick(self) -> None:
+        if self._shutting_down or self.stack.currentIndex() != 1:
+            return
+        try:
+            snap = self.canvas.export_session_snapshot()
+            if snap.get("pages"):
+                self.session_store.save_session(snap, session_key="latest")
+        except Exception as exc:
+            _LOGGER.debug("Autosave skipped: %s", exc)
+
+    def save_current_session(self) -> bool:
+        try:
+            snap = self.canvas.export_session_snapshot()
+            ok = self.session_store.save_session(snap, session_key="latest")
+            if ok:
+                self.canvas.show_gesture_toast("💾 Đã lưu phiên bảng cục bộ an toàn", duration_ms=1200.0)
+            return bool(ok)
+        except Exception as exc:
+            _LOGGER.warning("Cannot save whiteboard session: %s", exc)
+            return False
+
+    def restore_last_session(self) -> int:
+        try:
+            loaded = self.session_store.load_session(session_key="latest")
+            if not isinstance(loaded, dict) or not loaded.get("pages"):
+                self.canvas.show_gesture_toast("Chưa có phiên bảng nào được lưu trước đó", duration_ms=1200.0)
+                return 0
+            count = self.canvas.restore_session_snapshot(loaded)
+            self.canvas.show_gesture_toast(f"♻ Đã khôi phục phiên gần nhất ({count} đối tượng)", duration_ms=1400.0)
+            return count
+        except Exception as exc:
+            _LOGGER.warning("Cannot restore whiteboard session: %s", exc)
+            return 0
 
     def _on_camera_packet(self, pkt: dict) -> None:
         if self._shutting_down:
@@ -7596,9 +8417,15 @@ class AirTeachMainWindow(QMainWindow):
         accepted_hands = (1 if pkt.get("left_hand") else 0) + (1 if pkt.get("right_hand") else 0)
         vt = pkt.get("vision_telemetry") or {}
         prof_name = str(vt.get("perf_profile") or "AUTO")
-        self.telemetry_lbl.setText(
-            f"Sáng: {luma:.0f} | Tay: {accepted_hands}/{len(raw_hands)} | {fps:.1f} FPS ({prof_name})"
-        )
+        if self.cam_worker.debug_hud_enabled:
+            self.telemetry_lbl.setText(
+                f"Sáng: {luma:.0f} | Tay: {accepted_hands}/{len(raw_hands)} | {fps:.1f} FPS ({prof_name})"
+            )
+        else:
+            light_vi = {"LOW_LIGHT": "Thiếu sáng (đã bù)", "BACKLIT": "Ngược sáng (đã bù)"}.get(
+                str(light.get("lighting_mode") or "NORMAL"), "Ánh sáng ổn định"
+            )
+            self.telemetry_lbl.setText(f"{light_vi} • Nhận diện: {accepted_hands} tay")
         self.perf_pipeline.update_cv_fps(fps)
         self._refresh_status_pill()
 
@@ -7721,11 +8548,16 @@ class AirTeachMainWindow(QMainWindow):
             mini_badge = "POINTER"
 
         if hasattr(self.canvas, "mini_hud"):
+            mini_info = (
+                f"Sáng {luma:.0f} ({light.get('lighting_mode', 'NORMAL')}) • Tay {accepted_hands}/{len(raw_hands)}"
+                if self.cam_worker.debug_hud_enabled
+                else (f"Đang theo dõi {accepted_hands} bàn tay" if accepted_hands > 0 else "Đưa tay vào khung hình để viết")
+            )
             self.canvas.mini_hud.update_hud(
                 qimg,
                 badge=mini_badge,
                 fps=fps,
-                info_text=f"Sáng {luma:.0f} ({light.get('lighting_mode', 'NORMAL')}) • Tay {accepted_hands}/{len(raw_hands)}",
+                info_text=mini_info,
                 paused=paused,
             )
 
@@ -8059,8 +8891,11 @@ class AirTeachMainWindow(QMainWindow):
         if self.warmup_worker is not None and self.warmup_worker.isRunning():
             return
         if hasattr(self, "status_pill_lbl"):
-            core_tag = "⚡ Rust Core" if HAS_RUST_CORE else "Python Core"
-            self.status_pill_lbl.setText(f"{core_tag} · Đang nạp phần cứng, tài liệu & AI...")
+            if self.cam_worker.debug_hud_enabled:
+                core_tag = "⚡ Rust Core" if HAS_RUST_CORE else "Python Core"
+                self.status_pill_lbl.setText(f"{core_tag} · Đang nạp tài nguyên...")
+            else:
+                self.status_pill_lbl.setText("Đang khởi tạo...")
         self.perf_pipeline.probe_hardware_async()
         self.warmup_worker = EngineWarmupWorker(self)
         self.warmup_worker.warmup_done.connect(self._on_engine_warmup_done)
@@ -8447,9 +9282,19 @@ class AirTeachMainWindow(QMainWindow):
             else:
                 self.ai_mode_quick_btn.setText("⚡ Hybrid AI")
         if hasattr(self, "status_pill_lbl"):
-            base_txt = self.perf_pipeline.telemetry.status_pill_text()
-            prefix = "⚡ Rust · " if HAS_RUST_CORE else ""
-            self.status_pill_lbl.setText(f"{prefix}{base_txt}")
+            if self.cam_worker.debug_hud_enabled:
+                base_txt = self.perf_pipeline.telemetry.status_pill_text()
+                prefix = "⚡ Rust · " if HAS_RUST_CORE else ""
+                self.status_pill_lbl.setText(f"{prefix}{base_txt}")
+            else:
+                rm = self.local_ai_manager.routing_mode
+                if rm == AiRoutingMode.LOCAL:
+                    pill_clean = "Local AI · Sẵn sàng" if self.local_ai_manager.has_local_target() else "Local AI · Chưa nạp"
+                elif rm == AiRoutingMode.CLOUD:
+                    pill_clean = "Cloud AI · Sẵn sàng" if self.api_key else "Cloud AI · Chờ Key"
+                else:
+                    pill_clean = "Sẵn sàng giảng dạy"
+                self.status_pill_lbl.setText(pill_clean)
 
     def _on_quick_toggle_ai_mode(self) -> None:
         """1-click cycle: Cloud Gemini <-> Local AI Offline <-> Hybrid."""
@@ -8821,8 +9666,20 @@ class AirTeachMainWindow(QMainWindow):
         canvas_sz = (float(max(640, self.canvas.width())), float(max(420, self.canvas.height())))
         free_regs = find_free_regions_normalized(self.canvas._occupied_rects(), canvas_sz, max_regions=3)
         prompt = build_lasso_prompt(qact, free_regions_norm=free_regs)
-        self._set_sanitized_ai_html(f"Đang xử lý vùng khoanh ({qact.value})...")
-        self._start_hybrid_worker(prompt, png_bytes=png_bytes, structured_json=False, include_board_tools=(qact != LassoQuickAction.BEAUTIFY_LATEX))
+        act_vi = {
+            LassoQuickAction.SOLVE_AI: "Giải bài tập từng bước",
+            LassoQuickAction.WRITE_SOLUTION_TO_BOARD: "Viết lời giải lên bảng",
+            LassoQuickAction.BEAUTIFY_LATEX: "Chuyển sang chữ in & LaTeX",
+            LassoQuickAction.GENERATE_QUIZ: "Tạo 3 câu trắc nghiệm củng cố",
+            LassoQuickAction.EXPLAIN_QUICK: "Tóm tắt & giải thích nhanh",
+        }.get(qact, qact.value)
+        self._set_sanitized_ai_html(f"Đang xử lý vùng khoanh: **{act_vi}**...")
+        self._start_hybrid_worker(
+            prompt,
+            png_bytes=png_bytes,
+            structured_json=False,
+            include_board_tools=(qact not in (LassoQuickAction.BEAUTIFY_LATEX, LassoQuickAction.GENERATE_QUIZ)),
+        )
 
     def _on_region_cropped_for_ai(self, _png_bytes: bytes, cropped_pm: QPixmap) -> None:
         self.right_dock.setVisible(True)
@@ -9022,14 +9879,35 @@ class AirTeachMainWindow(QMainWindow):
                 self.spotlight_overlay.hide()
             except Exception:
                 pass
-        for timer_attr in ("ui_timer", "cursor_60hz_timer", "_cam_start_timer", "_warmup_timer", "_discovery_timer", "_onboarding_timer"):
+        for timer_attr in (
+            "ui_timer",
+            "cursor_60hz_timer",
+            "_cam_start_timer",
+            "_warmup_timer",
+            "_discovery_timer",
+            "_onboarding_timer",
+            "_autosave_timer",
+            "_autohide_restore_timer",
+        ):
             tmr = getattr(self, timer_attr, None)
             if tmr is not None:
                 try:
                     tmr.stop()
                 except Exception as exc:
                     _LOGGER.warning("%s stop error: %s", timer_attr, exc)
+        # Flush final auto-save snapshot cleanly before closing resources
+        try:
+            if hasattr(self, "canvas") and hasattr(self, "session_store"):
+                snap = self.canvas.export_session_snapshot()
+                if snap.get("pages"):
+                    self.session_store.save_session(snap, session_key="latest")
+        except Exception as exc:
+            _LOGGER.debug("Final session auto-save note: %s", exc)
         self._stop_audio_stream()
+        try:
+            self.local_ai_manager.shutdown()
+        except Exception as exc:
+            _LOGGER.warning("local_ai_manager shutdown note: %s", exc)
         try:
             self.cam_worker.release_camera_hardware()
             self.cam_worker.stop()

@@ -5,7 +5,7 @@ cd /d "%~dp0"
 title AirTeach AI — Tu dong Cai dat va Dong goi EXE (All-in-One)
 
 echo ============================================================================
-echo   AIRTEACH AI — TU DONG CAI DAT MOI TRUONG VA DONG GOI FILE .EXE CHUAN KHKT
+echo   AIRTEACH AI — TU DONG CAI DAT MOI TRUONG, BIEN DICH RUST VA DONG GOI .EXE
 echo ============================================================================
 echo   Thu muc du an: "%~dp0"
 echo.
@@ -252,11 +252,11 @@ if errorlevel 1 (
 
 echo.
 echo ============================================================================
-echo   [HOAN TAT 100%%] DA SAN SANG BAN CHINH THUC CHO MAY THI!
+echo   [HOAN TAT 100%%] DA SAN SANG BAN PHAT HANH AIRTEACH AI!
 echo   - File EXE        : "%REPO_DIR%\dist\AirTeachAI\AirTeachAI.exe"
-echo   - Launcher May Thi: "%REPO_DIR%\dist\AirTeachAI\Chay_AirTeachAI_AutoFix.bat"
-echo   Copy nguyen thu muc "dist\AirTeachAI" sang USB/May thi va chay
-echo   "Chay_AirTeachAI_AutoFix.bat" de mo ngay lap tuc!
+echo   - Trinh khoi chay : "%REPO_DIR%\dist\AirTeachAI\Chay_AirTeachAI_AutoFix.bat"
+echo   Co the sao chep nguyen thu muc "dist\AirTeachAI" sang may giang day va mo
+echo   "Chay_AirTeachAI_AutoFix.bat" hoac "AirTeachAI.exe" de su dung ngay!
 echo ============================================================================
 if not defined AIRTEACH_NO_PAUSE if not defined CI (
     echo.
