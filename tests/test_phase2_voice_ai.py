@@ -369,7 +369,15 @@ def test_all_five_instant_command_families_and_keyboard_bypass(qapp: QApplicatio
 # 3. Tier-2 Classroom VAD, Adaptive Window, Soft Chime & Mic Disconnect
 # ---------------------------------------------------------------------------
 
-def test_tier2_vad_window_extension_chime_and_mic_disconnect(qapp: QApplication) -> None:
+def test_tier2_vad_window_extension_chime_and_mic_disconnect(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.voice.vad_asr as vad_asr_mod
+
+    # Synthetic sine-wave probe tests the calibrated spectral adaptive VAD fallback
+    # deterministically even when neural `silero_vad.onnx` is installed on this host.
+    monkeypatch.setattr(vad_asr_mod, "_locate_silero_vad_model", lambda _p=None: None)
+
     chime = synthesize_soft_chime(24000)
     assert chime.dtype == np.float32
     assert chime.size > 4000
@@ -425,6 +433,24 @@ def test_tier2_vad_window_extension_chime_and_mic_disconnect(qapp: QApplication)
     engine._mark_mic_connected()
     assert engine.mic_connected is True
     assert notices[-1] == MIC_RECONNECTED_NOTICE_VI
+
+
+def test_locate_vietnamese_asr_skips_kws_folder(tmp_path: Path) -> None:
+    from src.voice.vad_asr import _locate_vietnamese_asr_dir
+
+    kws_dir = tmp_path / "sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20"
+    vi_dir = tmp_path / "sherpa-onnx-zipformer-vi-30M-int8-2026-02-09"
+    for folder in (kws_dir, vi_dir):
+        folder.mkdir(parents=True)
+        for name in ("encoder.int8.onnx", "decoder.onnx", "joiner.int8.onnx", "tokens.txt"):
+            (folder / name).write_bytes(b"stub")
+    (kws_dir / "keywords.txt").write_text("AIR TEACH\n", encoding="utf-8")
+
+    located = _locate_vietnamese_asr_dir(tmp_path)
+    assert located is not None
+    enc, _dec, _joi, _tokens, is_streaming = located
+    assert enc.parent == vi_dir
+    assert is_streaming is False
 
 
 # ---------------------------------------------------------------------------

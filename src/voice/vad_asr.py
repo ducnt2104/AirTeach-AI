@@ -201,9 +201,17 @@ def _locate_vietnamese_asr_dir(explicit_dir: Optional[Path] = None) -> Optional[
     for root in roots:
         if not root or not root.exists():
             continue
-        dirs = [root] + sorted(
-            [p for p in root.iterdir() if p.is_dir() and ("zipformer" in p.name.lower() or "vi" in p.name.lower())]
-        )
+        subdirs = [
+            p
+            for p in sorted(root.iterdir())
+            if p.is_dir()
+            and "kws" not in p.name.lower()
+            and "keyword" not in p.name.lower()
+            and ("zipformer" in p.name.lower() or "vi" in p.name.lower())
+        ]
+        # Prefer explicit Vietnamese ASR folders ahead of generic Zipformer folders.
+        subdirs.sort(key=lambda p: (0 if ("-vi" in p.name.lower() or "_vi" in p.name.lower() or "viet" in p.name.lower()) else 1, p.name.lower()))
+        dirs = ([root] if "kws" not in root.name.lower() and "keyword" not in root.name.lower() else []) + subdirs
         for folder in dirs:
             tokens = folder / "tokens.txt"
             if not tokens.exists():
@@ -212,6 +220,9 @@ def _locate_vietnamese_asr_dir(explicit_dir: Optional[Path] = None) -> Optional[
             decoders = sorted(folder.glob("decoder*.onnx"))
             joiners = sorted(folder.glob("joiner*.onnx"))
             if not (encoders and decoders and joiners):
+                continue
+            # Extra safety: skip KWS bundles even if renamed (they contain keywords*.txt).
+            if explicit_dir is None and (folder / "keywords.txt").exists():
                 continue
             enc = next((p for p in encoders if "int8" in p.name.lower()), encoders[0])
             dec = next((p for p in decoders if "int8" in p.name.lower()), decoders[0])
