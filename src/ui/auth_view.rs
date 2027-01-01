@@ -2,7 +2,7 @@
 //! - Step 1 Sign-Up: Unique username, display name, Argon2id password (>= 6 chars) validation
 //! - Step 2 Sign-Up: Guided 3-to-5 slight head angle captures -> L2-normalized Average Embedding stored in SQLite `users`
 //! - Sign-In: Default live Face ID (Cosine threshold + live bounding box feedback) with 1-click switch to Argon2id Password login
-//! - Explicit Camera lifecycle & hardware/permission error UI + DNT - Victer corner branding
+//! - Explicit Camera lifecycle & hardware/permission error UI + AIRTEACH AI corner branding
 
 use crate::ai::face_auth::{
     ENROLL_ANGLE_PROMPTS, MAX_FACE_ENROLL_SAMPLES, MIN_FACE_ENROLL_SAMPLES,

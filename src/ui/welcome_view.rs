@@ -1,5 +1,5 @@
 //! Branded Welcome & First-Run Onboarding View (`src/ui/welcome_view.rs`):
-//! - Presents bespoke vector identity for `AirTeach AI` by `DNT - Victer`
+//! - Presents bespoke vector identity for `AirTeach AI` by `AIRTEACH AI`
 //! - Clean Slate Policy: on fresh installs (`users` table empty), routes straight into First-Run Account Setup
 //!   without auto-logging in or seeding personal/school/mock data.
 
@@ -21,7 +21,7 @@ pub fn render_welcome_view(app: &mut AirTeachApp, ctx: &egui::Context) {
                 .inner_margin(egui::Margin::same(SPACE_LG)),
         )
         .show(ctx, |ui| {
-            // Top bar: Theme toggle + About DNT - Victer
+            // Top bar: Theme toggle + About AIRTEACH AI
             ui.horizontal(|ui| {
                 egui::Frame::none()
                     .fill(palette.surface)
@@ -30,7 +30,7 @@ pub fn render_welcome_view(app: &mut AirTeachApp, ctx: &egui::Context) {
                     .inner_margin(egui::Margin::symmetric(10.0, 4.0))
                     .show(ui, |ui| {
                         ui.label(
-                            RichText::new(format!("DNT - VICTER · EDUCATION TECH"))
+                            RichText::new(format!("AIRTEACH AI · EDUCATION TECH"))
                                 .font(FontId::monospace(11.0))
                                 .strong()
                                 .color(palette.secondary),

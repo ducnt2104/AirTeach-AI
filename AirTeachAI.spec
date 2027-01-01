@@ -101,7 +101,7 @@ def _add_collect_all(pkg_name: str, filter_pyside: bool = False) -> None:
     hiddenimports.extend(h)
 
 
-for pkg in ("mediapipe", "fitz", "pymupdf", "cv2", "docx", "pptx", "onnxruntime"):
+for pkg in ("mediapipe", "fitz", "pymupdf", "cv2", "docx", "pptx", "onnxruntime", "sherpa_onnx", "moderngl"):
     if importlib.util.find_spec(pkg) is not None:
         _add_collect_all(pkg)
 
@@ -164,6 +164,7 @@ if sys.platform == "win32":
             binaries.append((str(dll_path), "."))
 
 hiddenimports += collect_submodules("cv_engine")
+hiddenimports += collect_submodules("src")
 for _cv_mod in (
     "cv_engine.canvas_scene",
     "cv_engine.spotlight_tour",
@@ -185,6 +186,11 @@ hiddenimports += [
     "PySide6.QtWidgets",
     "PySide6.QtSvg",
     "PySide6.QtSvgWidgets",
+    "PySide6.QtOpenGL",
+    "PySide6.QtOpenGLWidgets",
+    "moderngl",
+    "glcontext",
+    "sherpa_onnx",
     "pymupdf",
     "fitz",
     "docx",

@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Output Sanitizer & Math Renderer (`cv_engine/output_sanitizer.py`)
-for AirTeach AI (DNT - Victer):
+for AirTeach AI:
 1. `OutputSanitizer`: fixes broken `$`, `$$`, `$$$` delimiters, eliminates stray raw `$`
    and leaked XML/HTML/pseudo-tags (`<arrow>`, `<right_arrow>`, `<=>`, `=>`, `->`, `<bullet>`, `<check>`),
    and converts LaTeX syntax into either:

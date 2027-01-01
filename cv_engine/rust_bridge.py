@@ -1324,3 +1324,99 @@ def preprocess_image_resize_sharpen_fast(
     if is_numpy:
         return out_arr
     return out_arr.tobytes()
+
+
+# =============================================================================
+# PHASE 2 RUST CORE BRIDGES (Vision Prep, 3D Geometry, Voice Router, Security)
+# =============================================================================
+
+
+def preprocess_camera_frame_fast(
+    frame: np.ndarray,
+    *,
+    mirror_flip: bool = True,
+    enable_clahe: bool = True,
+    gamma: float = 0.0,
+) -> Optional[Tuple[np.ndarray, str, float]]:
+    if not (HAS_RUST_CORE and hasattr(_rs, "preprocess_camera_frame_rs")) or frame is None or frame.size == 0:
+        return None
+    contig = np.ascontiguousarray(frame, dtype=np.uint8)
+    h, w = contig.shape[:2]
+    ch = 1 if contig.ndim == 2 else int(contig.shape[2])
+    raw_out, mode, eff_gamma = _rs.preprocess_camera_frame_rs(
+        contig.tobytes(), int(w), int(h), int(ch), bool(mirror_flip), bool(enable_clahe), float(gamma)
+    )
+    arr = np.frombuffer(raw_out, dtype=np.uint8).reshape(contig.shape).copy()
+    return (arr, str(mode), float(eff_gamma))
+
+
+def compute_3d_hand_interaction_fast(
+    left_lm: Optional[Sequence[Sequence[float]]] = None,
+    right_lm: Optional[Sequence[Sequence[float]]] = None,
+    prev_state_json: str = "{}",
+    dt_sec: float = 0.016,
+) -> Optional[str]:
+    if not (HAS_RUST_CORE and hasattr(_rs, "compute_3d_hand_interaction_rs")):
+        return None
+    l_in = [[float(p[0]), float(p[1]), float(p[2])] for p in left_lm] if left_lm is not None else None
+    r_in = [[float(p[0]), float(p[1]), float(p[2])] for p in right_lm] if right_lm is not None else None
+    return str(_rs.compute_3d_hand_interaction_rs(l_in, r_in, str(prev_state_json), float(dt_sec)))
+
+
+def make_geometry_3d_scene():
+    if HAS_RUST_CORE and hasattr(_rs, "RustGeometry3DScene"):
+        return _rs.RustGeometry3DScene()
+    return None
+
+
+def route_vietnamese_voice_fast(
+    text: str,
+    wake_triggered: bool = False,
+    asr_confidence: float = 1.0,
+) -> Optional[str]:
+    if not (HAS_RUST_CORE and hasattr(_rs, "route_vietnamese_voice_rs")):
+        return None
+    return str(_rs.route_vietnamese_voice_rs(str(text), bool(wake_triggered), float(asr_confidence)))
+
+
+def dpapi_encrypt_string_fast(secret: str) -> Optional[str]:
+    if HAS_RUST_CORE and hasattr(_rs, "dpapi_encrypt_string_rs"):
+        return str(_rs.dpapi_encrypt_string_rs(str(secret)))
+    return None
+
+
+def dpapi_decrypt_string_fast(token: str) -> Optional[str]:
+    if HAS_RUST_CORE and hasattr(_rs, "dpapi_decrypt_string_rs"):
+        return str(_rs.dpapi_decrypt_string_rs(str(token)))
+    return None
+
+
+def hash_pin_argon2id_fast(pin: str) -> Optional[str]:
+    if HAS_RUST_CORE and hasattr(_rs, "hash_pin_argon2id_rs"):
+        return str(_rs.hash_pin_argon2id_rs(str(pin)))
+    return None
+
+
+def verify_pin_argon2id_fast(pin: str, phc_hash: str) -> Optional[bool]:
+    if HAS_RUST_CORE and hasattr(_rs, "verify_pin_argon2id_rs"):
+        return bool(_rs.verify_pin_argon2id_rs(str(pin), str(phc_hash)))
+    return None
+
+
+def verify_file_sha256_streaming_fast(
+    file_path: str,
+    expected_sha256: str,
+    delete_on_mismatch: bool = True,
+) -> Optional[Tuple[bool, str]]:
+    if HAS_RUST_CORE and hasattr(_rs, "verify_file_sha256_streaming_rs"):
+        ok, actual = _rs.verify_file_sha256_streaming_rs(
+            str(file_path), str(expected_sha256), bool(delete_on_mismatch)
+        )
+        return (bool(ok), str(actual))
+    return None
+
+
+def make_security_store(db_path: str):
+    if HAS_RUST_CORE and hasattr(_rs, "RustSecurityStore"):
+        return _rs.RustSecurityStore(str(db_path))
+    return None

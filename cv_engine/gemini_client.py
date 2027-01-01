@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Resilient Gemini API Client & Multi-Layer API Key Manager (`cv_engine/gemini_client.py`)
-for AirTeach AI (DNT - Victer).
+for AirTeach AI.
 
 Implements:
 1. Multi-layer API Key priority:
@@ -29,6 +29,7 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -180,16 +181,125 @@ def read_dotenv_values(env_path: Optional[Path] = None) -> Dict[str, str]:
     return out
 
 
+_VAULT_LOCK = threading.RLock()
+_VAULT_CACHE: Dict[str, Any] = {}
+
+
+def _security_vault_path_for(settings_path: Path) -> Path:
+    return settings_path.parent / "security_vault.sqlite"
+
+
+def get_cached_security_store(vault_path: Path):
+    """Return a cached thread-safe RustSecurityStore per canonical path, recovering corrupted files."""
+    key = str(vault_path.resolve())
+    with _VAULT_LOCK:
+        cached = _VAULT_CACHE.get(key)
+        if cached is not None:
+            return cached
+        from cv_engine.rust_bridge import make_security_store
+
+        vault_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            store = make_security_store(str(vault_path))
+        except Exception as exc:
+            low = str(exc).lower()
+            if "malformed" in low or "not a database" in low:
+                _LOGGER.warning("Recreating corrupted security vault %s (%s)", vault_path, exc)
+                for suffix in ("", "-wal", "-shm"):
+                    p = Path(f"{vault_path}{suffix}")
+                    if p.exists():
+                        try:
+                            p.unlink()
+                        except OSError:
+                            pass
+                store = make_security_store(str(vault_path))
+            else:
+                raise
+        if store is not None:
+            _VAULT_CACHE[key] = store
+        return store
+
+
+def _store_api_key_dpapi(settings_path: Path, key_text: str) -> bool:
+    vault_path = _security_vault_path_for(settings_path)
+    with _VAULT_LOCK:
+        try:
+            store = get_cached_security_store(vault_path)
+            if store is None:
+                return False
+            if key_text:
+                store.store_api_key("gemini", key_text)
+            else:
+                store.delete_api_key("gemini")
+            return True
+        except Exception as exc:
+            if "malformed" in str(exc).lower():
+                _VAULT_CACHE.pop(str(vault_path.resolve()), None)
+                for suffix in ("", "-wal", "-shm"):
+                    p = Path(f"{vault_path}{suffix}")
+                    if p.exists():
+                        try:
+                            p.unlink()
+                        except OSError:
+                            pass
+                try:
+                    store = get_cached_security_store(vault_path)
+                    if store is not None:
+                        if key_text:
+                            store.store_api_key("gemini", key_text)
+                        else:
+                            store.delete_api_key("gemini")
+                        return True
+                except Exception as exc2:
+                    _LOGGER.warning("DPAPI security store recovery write failed: %s", exc2)
+            _LOGGER.warning("DPAPI security store write failed for %s: %s", settings_path, exc)
+            return False
+
+
+def _load_api_key_dpapi(settings_path: Path) -> Optional[str]:
+    vault_path = _security_vault_path_for(settings_path)
+    if not vault_path.exists():
+        return None
+    with _VAULT_LOCK:
+        try:
+            store = get_cached_security_store(vault_path)
+            if store is None:
+                return None
+            val = store.load_api_key("gemini")
+            return str(val) if val else None
+        except Exception as exc:
+            if "malformed" in str(exc).lower():
+                _VAULT_CACHE.pop(str(vault_path.resolve()), None)
+            _LOGGER.warning("DPAPI security store read failed for %s: %s", settings_path, exc)
+            return None
+
+
 def load_ui_api_settings(settings_path: Path = DEFAULT_SETTINGS_PATH) -> Dict[str, str]:
-    if not settings_path.exists():
-        return {}
-    try:
-        data = json.loads(settings_path.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            return {str(k): str(v) for k, v in data.items() if v is not None}
-    except Exception as exc:
-        _LOGGER.warning("Cannot read UI settings from %s: %s", settings_path, exc)
-    return {}
+    data: Dict[str, str] = {}
+    if settings_path.exists():
+        try:
+            loaded = json.loads(settings_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = {str(k): str(v) for k, v in loaded.items() if v is not None}
+        except Exception as exc:
+            _LOGGER.warning("Cannot read UI settings from %s: %s", settings_path, exc)
+
+    # Auto-migrate any legacy plaintext API key in config.json into Windows DPAPI SQLite vault
+    legacy_plain = _clean_env_value(data.get("ui_gemini_api_key", ""))
+    if legacy_plain:
+        if _store_api_key_dpapi(settings_path, legacy_plain):
+            scrubbed = {k: v for k, v in data.items() if k != "ui_gemini_api_key"}
+            try:
+                settings_path.write_text(json.dumps(scrubbed, ensure_ascii=False, indent=2), encoding="utf-8")
+            except OSError as exc:
+                _LOGGER.warning("Cannot scrub migrated plaintext key from %s: %s", settings_path, exc)
+        data["ui_gemini_api_key"] = legacy_plain
+        return data
+
+    dpapi_key = _load_api_key_dpapi(settings_path)
+    if dpapi_key:
+        data["ui_gemini_api_key"] = dpapi_key
+    return data
 
 
 def save_ui_api_settings(
@@ -204,15 +314,23 @@ def save_ui_api_settings(
     pointer_sensitivity: Optional[float] = None,
     auto_hide_toolbar: Optional[bool] = None,
     board_bg_mode: Optional[str] = None,
+    first_run_wizard_done: Optional[bool] = None,
 ) -> Dict[str, str]:
     settings_path.parent.mkdir(parents=True, exist_ok=True)
     data = load_ui_api_settings(settings_path)
+    effective_key = data.pop("ui_gemini_api_key", "")
     if ui_api_key is not None:
         cleaned = _clean_env_value(ui_api_key)
-        if cleaned:
-            data["ui_gemini_api_key"] = cleaned
-        else:
-            data.pop("ui_gemini_api_key", None)
+        effective_key = cleaned
+        if not _store_api_key_dpapi(settings_path, cleaned) and cleaned:
+            try:
+                from cv_engine.rust_bridge import dpapi_encrypt_string_fast
+
+                tok = dpapi_encrypt_string_fast(cleaned)
+                if tok:
+                    data["ui_gemini_api_key_dpapi"] = tok
+            except Exception as exc:
+                _LOGGER.warning("DPAPI encryption fallback failed: %s", exc)
     if preferred_model is not None:
         m = preferred_model.strip()
         if m:
@@ -243,7 +361,13 @@ def save_ui_api_settings(
         data["auto_hide_toolbar"] = "true" if auto_hide_toolbar else "false"
     if board_bg_mode is not None:
         data["board_bg_mode"] = str(board_bg_mode).strip().lower()
-    settings_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    if first_run_wizard_done is not None:
+        data["first_run_wizard_done"] = "true" if first_run_wizard_done else "false"
+    # Guarantee ZERO plaintext `ui_gemini_api_key` written to disk JSON
+    disk_data = {k: v for k, v in data.items() if k != "ui_gemini_api_key"}
+    settings_path.write_text(json.dumps(disk_data, ensure_ascii=False, indent=2), encoding="utf-8")
+    if effective_key:
+        data["ui_gemini_api_key"] = effective_key
     return data
 
 

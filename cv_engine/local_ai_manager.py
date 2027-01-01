@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Local AI Engine Manager & Smart Hybrid Router (`cv_engine/local_ai_manager.py`)
-for AirTeach AI (DNT - Victer):
+for AirTeach AI:
 1. Auto-discovers local OpenAI-compatible & native servers:
    - Ollama (`http://localhost:11434`)
    - LM Studio (`http://localhost:1234`)

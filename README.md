@@ -1,4 +1,4 @@
-# AirTeach AI (DNT - Victer)
+# AirTeach AI
 
 **Bảng Thông Minh Không Chạm Thế Hệ Mới** — Ứng dụng giảng dạy tương tác chạy cục bộ 60 FPS kết hợp lõi tính toán **Rust Native (`airteach_core_rs` v2.0.0)**, nhận diện cử chỉ **1 Tay & 2 Tay** (MediaPipe Hand Landmarker), bảng vẽ vô tận theo kiến trúc **Object Canvas**, **Bảng Chọn Tròn Chuột Phải 8 hướng + vòng chọn con**, trình chiếu đa định dạng **PDF / PPTX / DOCX / Ảnh**, đính kèm tệp tiếng Việt UTF-8 vào Trợ lý AI và kiến trúc **AI Hybrid (Gemini Cloud Full Model ↔ Local AI GGUF Offline)**.
 
@@ -307,4 +307,4 @@ AirTeach AI **không ghi dữ liệu cấu hình vào `Program Files` hay thư m
 
 ---
 
-**AirTeach AI — DNT - Victer** · *Smartboard Không Chạm, Hiệu Năng Rust, Trình Chiếu Đa Định Dạng & AI Hybrid Sư Phạm.*
+**AirTeach AI** · *Smartboard Không Chạm, Hiệu Năng Rust, Trình Chiếu Đa Định Dạng & AI Hybrid Sư Phạm.*

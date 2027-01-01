@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Persistent Headless MediaPipe HandLandmarker + 5-Point Aligned ArcFace/SFace Co-Processor
-(`scripts/mediapipe_hand_worker.py`) for AirTeach AI — DNT - Victer.
+(`scripts/mediapipe_hand_worker.py`) for AirTeach AI.
 
 Delegates directly to `cv_engine.sidecar_worker` when `cv_engine/` is present, and includes a
 complete standalone implementation of the exact `cv_engine` pipeline so portable single-binary

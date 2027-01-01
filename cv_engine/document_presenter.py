@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Native PDF & PowerPoint (PPT / PPTX) Presentation & Annotation Export Engine
-(`cv_engine/document_presenter.py`) for AirTeach AI (DNT - Victer).
+(`cv_engine/document_presenter.py`) for AirTeach AI.
 
 Capabilities:
 1. High-DPI PDF rendering via PyMuPDF (`pymupdf` / `fitz`) at `2.0x` scale with

@@ -45,7 +45,7 @@ pub struct DiscoveredLocalServer {
 }
 
 pub const IMMUTABLE_LOCAL_SYSTEM_PREFIX: &str =
-    "Bạn là Trợ lý Sư phạm AirTeach AI (DNT - Victer). Trả lời ngắn gọn bằng tiếng Việt. \
+    "Bạn là Trợ lý Sư phạm AirTeach AI. Trả lời ngắn gọn bằng tiếng Việt. \
      Không dùng ký tự $$$ hay thẻ <arrow>; dùng mũi tên chuẩn →, ⇒, ⇔ và công thức rõ ràng.";
 
 pub struct LocalAIManager;

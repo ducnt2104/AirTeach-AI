@@ -1728,3 +1728,310 @@ impl RustDualHandStateMachine {
         Ok(out)
     }
 }
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct HandInteraction3DState {
+    #[serde(default)]
+    prev_mode: String,
+    #[serde(default)]
+    prev_mid: Option<(f64, f64, f64)>,
+    #[serde(default)]
+    prev_dist: Option<f64>,
+    #[serde(default)]
+    prev_angle_deg: Option<f64>,
+    #[serde(default)]
+    prev_single_xy: Option<(f64, f64)>,
+    #[serde(default)]
+    smoothed_dist: Option<f64>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct HandInteraction3DOutput {
+    mode: String,
+    orbit_yaw_deg: f64,
+    orbit_pitch_deg: f64,
+    scale_factor: f64,
+    pan_dx: f64,
+    pan_dy: f64,
+    ray_extend_delta: f64,
+    neon_finger_pairs: Vec<((f64, f64, f64), (f64, f64, f64))>,
+    next_state: HandInteraction3DState,
+}
+
+#[derive(Clone, Debug)]
+struct SingleHand3DInfo {
+    is_open_palm: bool,
+    is_pinch: bool,
+    is_fist: bool,
+    is_index_only: bool,
+    is_two_fingers: bool,
+    center: (f64, f64, f64),
+    pointer_xy: (f64, f64),
+}
+
+fn analyze_single_hand_3d(lm: &[Vec<f64>]) -> Option<SingleHand3DInfo> {
+    if lm.len() < 21 || lm.iter().any(|p| p.len() < 2) {
+        return None;
+    }
+    let wrist = pt3(lm, WRIST);
+    let mid_mcp = pt3(lm, MIDDLE_MCP);
+    let palm_scale = dist3(wrist, mid_mcp).max(1e-4);
+
+    let idx_up = is_finger_ext(
+        lm, palm_scale, INDEX_MCP, INDEX_PIP, INDEX_DIP, INDEX_TIP, false,
+    );
+    let mid_up = is_finger_ext(
+        lm, palm_scale, MIDDLE_MCP, MIDDLE_PIP, MIDDLE_DIP, MIDDLE_TIP, false,
+    );
+    let ring_up = is_finger_ext(
+        lm, palm_scale, RING_MCP, RING_PIP, RING_DIP, RING_TIP, false,
+    );
+    let pinky_up = is_finger_ext(
+        lm, palm_scale, PINKY_MCP, PINKY_PIP, PINKY_DIP, PINKY_TIP, false,
+    );
+
+    let thumb_tip = pt3(lm, THUMB_TIP);
+    let index_tip = pt3(lm, INDEX_TIP);
+    let pinch_ratio = dist3(thumb_tip, index_tip) / palm_scale;
+
+    let is_open_palm = idx_up && mid_up && ring_up && pinky_up && pinch_ratio > 0.36;
+    let is_pinch = !is_open_palm && pinch_ratio < 0.35;
+    let is_fist = !is_open_palm && !is_pinch && !idx_up && !mid_up && !ring_up && !pinky_up;
+    let is_index_only = idx_up && !mid_up && !ring_up && !pinky_up && !is_pinch;
+    let is_two_fingers = idx_up && mid_up && !ring_up && !pinky_up && !is_pinch;
+
+    let pointer_xy = if is_pinch {
+        (
+            0.5 * (thumb_tip.0 + index_tip.0),
+            0.5 * (thumb_tip.1 + index_tip.1),
+        )
+    } else if is_open_palm || is_fist {
+        (mid_mcp.0, mid_mcp.1)
+    } else {
+        (index_tip.0, index_tip.1)
+    };
+
+    Some(SingleHand3DInfo {
+        is_open_palm,
+        is_pinch,
+        is_fist,
+        is_index_only,
+        is_two_fingers,
+        center: mid_mcp,
+        pointer_xy,
+    })
+}
+
+fn parse_prev_3d_state(prev_state_json: &str) -> HandInteraction3DState {
+    let trimmed = prev_state_json.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return HandInteraction3DState::default();
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(inner) = val.get("next_state") {
+            if let Ok(st) = serde_json::from_value::<HandInteraction3DState>(inner.clone()) {
+                return st;
+            }
+        }
+        if let Ok(st) = serde_json::from_value::<HandInteraction3DState>(val) {
+            return st;
+        }
+    }
+    HandInteraction3DState::default()
+}
+
+fn wrap_angle_delta_deg(delta: f64) -> f64 {
+    let mut d = delta;
+    while d > 180.0 {
+        d -= 360.0;
+    }
+    while d < -180.0 {
+        d += 360.0;
+    }
+    d
+}
+
+/// Core 3D single-hand & dual-hand interaction engine returning deterministic JSON:
+/// Modes: `IDLE` | `SINGLE_POINTER` | `SINGLE_DRAW` | `SINGLE_ERASE` |
+///        `TWO_HAND_ORBIT_3D` | `TWO_HAND_ZOOM_3D` | `TWO_HAND_EXTEND_EDGE` | `NEON_STRINGS`
+pub fn compute_3d_hand_interaction_core(
+    left_lm: Option<&[Vec<f64>]>,
+    right_lm: Option<&[Vec<f64>]>,
+    prev_state_json: &str,
+    dt_sec: f64,
+) -> String {
+    let _dt = if dt_sec.is_finite() && dt_sec > 1e-4 {
+        dt_sec.clamp(0.001, 0.25)
+    } else {
+        0.016
+    };
+    let prev = parse_prev_3d_state(prev_state_json);
+
+    let left_info = left_lm.and_then(analyze_single_hand_3d);
+    let right_info = right_lm.and_then(analyze_single_hand_3d);
+
+    let mut orbit_yaw_deg = 0.0_f64;
+    let mut orbit_pitch_deg = 0.0_f64;
+    let mut scale_factor = 1.0_f64;
+    let mut pan_dx = 0.0_f64;
+    let mut pan_dy = 0.0_f64;
+    let mut ray_extend_delta = 0.0_f64;
+    let mut neon_finger_pairs: Vec<((f64, f64, f64), (f64, f64, f64))> = Vec::new();
+    let mut next_state = HandInteraction3DState::default();
+
+    let mode: &'static str = match (left_lm, left_info, right_lm, right_info) {
+        (Some(llm), Some(li), Some(rlm), Some(ri)) => {
+            // Extract all 5 fingertip pairs [4, 8, 12, 16, 20] whenever both hands are tracked
+            const FINGERTIPS: [usize; 5] = [THUMB_TIP, INDEX_TIP, MIDDLE_TIP, RING_TIP, PINKY_TIP];
+            for &tip_idx in &FINGERTIPS {
+                neon_finger_pairs.push((pt3(llm, tip_idx), pt3(rlm, tip_idx)));
+            }
+
+            let dx = ri.center.0 - li.center.0;
+            let dy = ri.center.1 - li.center.1;
+            let dz = ri.center.2 - li.center.2;
+            let raw_dist = (dx * dx + dy * dy + 0.25 * dz * dz).sqrt().max(0.02);
+            let dist = match prev.smoothed_dist {
+                Some(sd) => 0.45 * sd + 0.55 * raw_dist,
+                None => raw_dist,
+            };
+            let mid = (
+                0.5 * (li.center.0 + ri.center.0),
+                0.5 * (li.center.1 + ri.center.1),
+                0.5 * (li.center.2 + ri.center.2),
+            );
+            let angle_deg = dy.atan2(dx).to_degrees();
+
+            let m = if (li.is_pinch && ri.is_index_only)
+                || (ri.is_pinch && li.is_index_only)
+                || (li.is_index_only && ri.is_index_only)
+            {
+                if prev.prev_mode == "TWO_HAND_EXTEND_EDGE" {
+                    if let Some(pd) = prev.prev_dist {
+                        let d_ext = dist - pd;
+                        if d_ext.abs() > 0.002 {
+                            ray_extend_delta = d_ext.clamp(-0.35, 0.35);
+                        }
+                    }
+                }
+                "TWO_HAND_EXTEND_EDGE"
+            } else if li.is_pinch && ri.is_pinch {
+                if prev.prev_mode == "TWO_HAND_ZOOM_3D" {
+                    if let Some(pd) = prev.prev_dist {
+                        if (dist - pd).abs() > 0.002 {
+                            scale_factor = (dist / pd.max(0.02)).clamp(0.75, 1.35);
+                        }
+                    }
+                    if let Some(pm) = prev.prev_mid {
+                        let mdx = mid.0 - pm.0;
+                        let mdy = mid.1 - pm.1;
+                        if mdx.hypot(mdy) > 0.002 {
+                            pan_dx = mdx.clamp(-0.20, 0.20);
+                            pan_dy = mdy.clamp(-0.20, 0.20);
+                        }
+                    }
+                }
+                "TWO_HAND_ZOOM_3D"
+            } else if li.is_open_palm && ri.is_open_palm {
+                if prev.prev_mode == "NEON_STRINGS" {
+                    if let Some(pm) = prev.prev_mid {
+                        let mdx = mid.0 - pm.0;
+                        let mdy = mid.1 - pm.1;
+                        if mdx.hypot(mdy) > 0.002 {
+                            pan_dx = mdx.clamp(-0.18, 0.18);
+                            pan_dy = mdy.clamp(-0.18, 0.18);
+                        }
+                    }
+                }
+                "NEON_STRINGS"
+            } else {
+                // Both fists, fist + open/pinch, two fingers, or mixed dual-hand -> 3D Orbit
+                let _ = (li.is_fist, li.is_two_fingers, ri.is_fist, ri.is_two_fingers);
+                if prev.prev_mode == "TWO_HAND_ORBIT_3D" {
+                    if let Some(pm) = prev.prev_mid {
+                        let mdx = mid.0 - pm.0;
+                        let mdy = mid.1 - pm.1;
+                        if mdx.abs() > 0.0015 {
+                            orbit_yaw_deg = (mdx * 240.0).clamp(-35.0, 35.0);
+                        }
+                        if mdy.abs() > 0.0015 {
+                            orbit_pitch_deg = (mdy * 200.0).clamp(-30.0, 30.0);
+                        }
+                    }
+                    if let Some(pa) = prev.prev_angle_deg {
+                        let da = wrap_angle_delta_deg(angle_deg - pa);
+                        if da.abs() > 0.5 && orbit_yaw_deg.abs() < 1e-4 {
+                            orbit_yaw_deg = (da * 0.65).clamp(-35.0, 35.0);
+                        }
+                    }
+                }
+                "TWO_HAND_ORBIT_3D"
+            };
+
+            next_state.prev_mode = m.to_string();
+            next_state.prev_mid = Some(mid);
+            next_state.prev_dist = Some(dist);
+            next_state.smoothed_dist = Some(dist);
+            next_state.prev_angle_deg = Some(angle_deg);
+            next_state.prev_single_xy = None;
+            m
+        }
+        (_, Some(single), _, None) | (_, None, _, Some(single)) => {
+            let m = if single.is_open_palm {
+                "SINGLE_ERASE"
+            } else if single.is_pinch {
+                "SINGLE_DRAW"
+            } else {
+                "SINGLE_POINTER"
+            };
+            if prev.prev_mode == m {
+                if let Some(pxy) = prev.prev_single_xy {
+                    let sdx = single.pointer_xy.0 - pxy.0;
+                    let sdy = single.pointer_xy.1 - pxy.1;
+                    if sdx.hypot(sdy) > 0.0015 {
+                        pan_dx = sdx.clamp(-0.20, 0.20);
+                        pan_dy = sdy.clamp(-0.20, 0.20);
+                    }
+                }
+            }
+            next_state.prev_mode = m.to_string();
+            next_state.prev_single_xy = Some(single.pointer_xy);
+            m
+        }
+        _ => {
+            next_state.prev_mode = "IDLE".to_string();
+            "IDLE"
+        }
+    };
+
+    let out = HandInteraction3DOutput {
+        mode: mode.to_string(),
+        orbit_yaw_deg: round4(orbit_yaw_deg),
+        orbit_pitch_deg: round4(orbit_pitch_deg),
+        scale_factor: round4(scale_factor),
+        pan_dx: round4(pan_dx),
+        pan_dy: round4(pan_dy),
+        ray_extend_delta: round4(ray_extend_delta),
+        neon_finger_pairs,
+        next_state,
+    };
+    serde_json::to_string(&out).unwrap_or_else(|_| {
+        "{\"mode\":\"IDLE\",\"orbit_yaw_deg\":0.0,\"orbit_pitch_deg\":0.0,\"scale_factor\":1.0,\"pan_dx\":0.0,\"pan_dy\":0.0,\"ray_extend_delta\":0.0,\"neon_finger_pairs\":[],\"next_state\":{}}".to_string()
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (left_lm = None, right_lm = None, prev_state_json = "{}", dt_sec = 0.016))]
+pub fn compute_3d_hand_interaction_rs(
+    left_lm: Option<Vec<Vec<f64>>>,
+    right_lm: Option<Vec<Vec<f64>>>,
+    prev_state_json: &str,
+    dt_sec: f64,
+) -> String {
+    compute_3d_hand_interaction_core(
+        left_lm.as_deref(),
+        right_lm.as_deref(),
+        prev_state_json,
+        dt_sec,
+    )
+}

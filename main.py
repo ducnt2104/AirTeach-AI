@@ -80,6 +80,7 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QScrollArea,
     QMenu,
+    QSystemTrayIcon,
 )
 
 import importlib.util
@@ -155,6 +156,7 @@ from cv_engine.gemini_client import (
     build_model_chain,
     clear_ui_api_key,
     compress_snapshot_png,
+    get_cached_security_store,
     load_ui_api_settings,
     mask_api_key,
     resolve_api_key_layered,
@@ -194,10 +196,20 @@ from cv_engine.rust_bridge import (
     HAS_RUST_CORE,
     RUST_CORE_VERSION,
     auto_balance_classroom_frame_fast,
+    compute_3d_hand_interaction_fast,
+    hash_pin_argon2id_fast,
     make_atomic_frame_slot,
+    make_security_store,
     map_landmark_to_canvas_fast,
     map_landmarks_batch_to_canvas_fast,
+    verify_pin_argon2id_fast,
 )
+from src.ai.model_manager import ModelManager, TeacherAiManagerDialog
+from src.render.ar_3d_renderer import AR3DGeometryViewport
+from src.ui.first_run_wizard import FirstRunTeacherWizard, should_show_first_run_wizard
+from src.ui.floating_dock import AppWorkMode, CollapsibleFloatingDock
+from src.ui.voice_status_bar import VoiceStatusOverlayBar
+from src.voice.voice_controller import ThreeTierVoiceController
 from cv_engine.session_store import WhiteboardSessionStore, serialize_scene_objects
 from cv_engine.spotlight_tour import SpotlightTourOverlay, build_default_airteach_spotlight_steps
 from cv_engine.user_guide_dialog import GestureCheatSheetDialog, OnboardingTourDialog, UserGuideDialog
@@ -372,6 +384,28 @@ def sanitize_username(username: str) -> str:
     return cleaned or "teacher"
 
 
+_SECURITY_STORE_SINGLETON = None
+
+
+def get_security_store():
+    """Return process-wide bundled SQLite WAL RustSecurityStore (DPAPI + AES-256-GCM + Argon2id)."""
+    global _SECURITY_STORE_SINGLETON
+    if _SECURITY_STORE_SINGLETON is None:
+        vault_path = get_user_data_dir() / "security_vault.sqlite"
+        try:
+            store = get_cached_security_store(vault_path)
+        except Exception as exc:
+            _LOGGER.warning("Security vault initialization note: %s", exc)
+            store = None
+        if store is not None:
+            try:
+                store.migrate_legacy_plaintext_files(str(get_user_data_dir()))
+            except Exception as exc:
+                _LOGGER.warning("Legacy plaintext security migration note: %s", exc)
+        _SECURITY_STORE_SINGLETON = store
+    return _SECURITY_STORE_SINGLETON
+
+
 def hash_pin_pbkdf2(pin: str) -> str:
     salt = secrets.token_hex(16)
     dk = hashlib.pbkdf2_hmac("sha256", pin.strip().encode("utf-8"), salt.encode("ascii"), 120_000)
@@ -382,6 +416,10 @@ def verify_pin_hash(pin: str, stored_hash: Optional[str]) -> bool:
     if not stored_hash:
         return False
     clean_pin = pin.strip()
+    if stored_hash.startswith("$argon2"):
+        res = verify_pin_argon2id_fast(clean_pin, stored_hash)
+        if res is not None:
+            return bool(res)
     if stored_hash.startswith("pbkdf2_sha256$"):
         parts = stored_hash.split("$")
         if len(parts) != 3:
@@ -396,14 +434,31 @@ def verify_pin_hash(pin: str, stored_hash: Optional[str]) -> bool:
 
 
 def load_users_db() -> List[Dict[str, Any]]:
-    if not USERS_DB_PATH.exists():
-        return []
-    try:
-        data = json.loads(USERS_DB_PATH.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except Exception as exc:
-        _LOGGER.warning("Failed reading users DB %s: %s", USERS_DB_PATH, exc)
-        return []
+    merged: Dict[str, Dict[str, Any]] = {}
+    store = get_security_store()
+    if store is not None:
+        try:
+            for uname, dname, has_face in store.list_teacher_accounts():
+                merged[uname] = {
+                    "username": uname,
+                    "full_name": dname or uname,
+                    "encrypted_vault": True,
+                    "has_encrypted_face": bool(has_face),
+                }
+        except Exception as exc:
+            _LOGGER.warning("Failed listing accounts from security vault: %s", exc)
+    if USERS_DB_PATH.exists():
+        try:
+            data = json.loads(USERS_DB_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                for rec in data:
+                    if isinstance(rec, dict) and rec.get("username"):
+                        uname = str(rec["username"])
+                        if uname not in merged:
+                            merged[uname] = rec
+        except Exception as exc:
+            _LOGGER.warning("Failed reading users DB %s: %s", USERS_DB_PATH, exc)
+    return list(merged.values())
 
 
 def save_users_db(users: List[Dict[str, Any]]) -> None:
@@ -1929,14 +1984,28 @@ class AuthGateWidget(QWidget):
         ):
             idx = max(0, self.si_user_combo.currentIndex())
             user = self.users[idx]
-            emb_path = Path(user.get("face_embedding_path", ""))
-            if emb_path.exists():
+            templates: List[List[float]] = []
+            store = get_security_store()
+            if store is not None and user.get("username"):
                 try:
-                    enrolled_arr = np.load(str(emb_path))
-                    if enrolled_arr.ndim == 1:
-                        templates = [enrolled_arr.tolist()]
-                    else:
-                        templates = [row.tolist() for row in enrolled_arr]
+                    dec_emb = store.load_teacher_face_embedding(str(user["username"]))
+                    if dec_emb is not None and len(dec_emb) > 0:
+                        templates = [[float(v) for v in dec_emb]]
+                except Exception as exc:
+                    _LOGGER.warning("Encrypted face template load note: %s", exc)
+            if not templates:
+                emb_path = Path(user.get("face_embedding_path", ""))
+                if emb_path.exists():
+                    try:
+                        enrolled_arr = np.load(str(emb_path))
+                        if enrolled_arr.ndim == 1:
+                            templates = [enrolled_arr.tolist()]
+                        else:
+                            templates = [row.tolist() for row in enrolled_arr]
+                    except Exception as exc:
+                        _LOGGER.warning("Legacy face template read failed: %s", exc)
+            if templates:
+                try:
                     sim = multi_template_cosine_similarity(
                         self.last_face_emb_512, templates, mode="top2"
                     )
@@ -2016,23 +2085,38 @@ class AuthGateWidget(QWidget):
 
         username = sanitize_username(raw_user)
         tmpl_matrix = np.stack(self.signup_samples, axis=0).astype(np.float32)
+        mean_emb = np.mean(tmpl_matrix, axis=0).astype(np.float32)
+        norm_m = float(np.linalg.norm(mean_emb))
+        if norm_m > 1e-7:
+            mean_emb = mean_emb / norm_m
 
-        FACE_EMB_DIR.mkdir(parents=True, exist_ok=True)
-        npy_path = FACE_EMB_DIR / f"{username}.npy"
-        np.save(str(npy_path), tmpl_matrix)
-
-        user_record = {
-            "username": username,
-            "full_name": full_name,
-            "pin_hash": hash_pin_pbkdf2(pin),
-            "face_embedding_path": str(npy_path).replace("\\", "/"),
-            "template_count": int(tmpl_matrix.shape[0]),
-            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        }
-
-        users = [u for u in load_users_db() if u.get("username") != username]
-        users.append(user_record)
-        save_users_db(users)
+        store = get_security_store()
+        if store is not None:
+            # Store teacher PIN (Argon2id) and Face embedding (AES-256-GCM) inside encrypted SQLite vault (zero .npy files!)
+            store.upsert_teacher_account(
+                username,
+                full_name,
+                pin,
+                [float(v) for v in mean_emb.tolist()],
+            )
+            legacy_npy = FACE_EMB_DIR / f"{username}.npy"
+            if legacy_npy.exists():
+                try:
+                    legacy_npy.unlink()
+                except OSError as exc:
+                    _LOGGER.warning("Could not remove legacy raw .npy %s: %s", legacy_npy, exc)
+        else:
+            pin_h = hash_pin_argon2id_fast(pin) or hash_pin_pbkdf2(pin)
+            user_record = {
+                "username": username,
+                "full_name": full_name,
+                "pin_hash": pin_h,
+                "template_count": int(tmpl_matrix.shape[0]),
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            users = [u for u in load_users_db() if u.get("username") != username]
+            users.append(user_record)
+            save_users_db(users)
 
         self.signup_samples.clear()
         self.capture_face_btn.setText("Chụp Mẫu Khuôn Mặt 5-Góc (0/5 mẫu)")
@@ -2042,7 +2126,7 @@ class AuthGateWidget(QWidget):
         self._refresh_tabs()
         self.tabs.setCurrentIndex(1)
         self.status_lbl.setStyleSheet("color: #22C55E; font-weight: 700;")
-        self.status_lbl.setText("Đăng ký thành công! Tài khoản đã lưu cục bộ. Chuyển sang Đăng nhập.")
+        self.status_lbl.setText("Đăng ký thành công! Tài khoản đã lưu mã hóa an toàn. Chuyển sang Đăng nhập.")
 
     def _on_signin_with_pin(self) -> None:
         if not self.users:
@@ -2051,8 +2135,17 @@ class AuthGateWidget(QWidget):
         idx = max(0, self.si_user_combo.currentIndex())
         user = self.users[idx]
         pin = self.si_pin_edit.text().strip()
-        stored_hash = user.get("pin_hash") or user.get("pin_sha256")
-        if verify_pin_hash(pin, stored_hash):
+        pin_ok = False
+        store = get_security_store()
+        if store is not None and user.get("username"):
+            try:
+                pin_ok = bool(store.verify_teacher_pin(str(user["username"]), pin))
+            except Exception as exc:
+                _LOGGER.warning("Security vault PIN check note: %s", exc)
+        if not pin_ok:
+            stored_hash = user.get("pin_hash") or user.get("pin_sha256")
+            pin_ok = verify_pin_hash(pin, stored_hash)
+        if pin_ok:
             self.si_pin_edit.clear()
             self.cam_worker.resume_camera_hardware()
             self.authenticated.emit(user)
@@ -6989,7 +7082,13 @@ class AirTeachMainWindow(QMainWindow):
         self.gemini_conn_status: ApiConnectionStatus = ApiConnectionStatus.UNCONFIGURED
         self.perf_pipeline = PerformancePipeline()
         self.local_ai_manager = LocalAIManager()
+        self.model_manager = ModelManager()
         self.session_store = WhiteboardSessionStore()
+        self.active_work_mode: AppWorkMode = AppWorkMode.WHITEBOARD
+        self._ar3d_hand_state_json: str = "{}"
+        self._last_mic_gesture_tap_t: float = 0.0
+        self.tray_icon: Optional[QSystemTrayIcon] = None
+        get_security_store()
         self.gemini_worker: Optional[GeminiVisionWorker] = None
         self.hybrid_worker: Optional[HybridAiWorker] = None
         self.discovery_worker: Optional[LocalDiscoveryWorker] = None
@@ -7086,6 +7185,33 @@ class AirTeachMainWindow(QMainWindow):
         self.overlay_shortcut.activated.connect(self._on_toggle_transparent_overlay)
         self.curtain_shortcut = QShortcut(QKeySequence("Ctrl+Shift+C"), self)
         self.curtain_shortcut.activated.connect(self._on_cycle_curtain_mode)
+        self.ptt_voice_shortcut = QShortcut(QKeySequence("Ctrl+Space"), self)
+        self.ptt_voice_shortcut.activated.connect(self._on_push_to_talk_triggered)
+
+        # 3-Tier Offline Vietnamese Voice Controller (Wake Word -> VAD+ASR -> Lecture Gate + Local AI Executor)
+        self.voice_controller = ThreeTierVoiceController(
+            command_dispatcher=self._dispatch_voice_command,
+            enable_chime=os.environ.get("QT_QPA_PLATFORM") != "offscreen",
+            parent=self,
+        )
+        self.voice_controller.wake_state_changed.connect(self.voice_status_bar.set_wake_state)
+        self.voice_controller.transcript_recognized.connect(self.voice_status_bar.set_recognized_transcript)
+        self.voice_controller.command_executed.connect(self._on_voice_command_executed_feedback)
+        self.voice_controller.device_notice.connect(self._on_voice_device_notice)
+        self.voice_status_bar.mic_clicked.connect(self._on_push_to_talk_triggered)
+        self.voice_status_bar.command_submitted.connect(self._on_keyboard_voice_command)
+
+        # System Tray Icon synchronized with multi-size airteach.ico
+        if QSystemTrayIcon.isSystemTrayAvailable() and APP_LOGO_ICO.exists():
+            self.tray_icon = QSystemTrayIcon(QIcon(str(APP_LOGO_ICO)), self)
+            self.tray_icon.setToolTip("AirTeach AI — Bảng Giảng Dạy Thông Minh")
+            tray_menu = QMenu(self)
+            tray_menu.addAction("Mở bảng giảng dạy", self.showNormal)
+            tray_menu.addAction("Chuyển sang Hình học Không gian 3D", lambda: self._on_work_mode_changed(AppWorkMode.GEOMETRY_3D.value))
+            tray_menu.addSeparator()
+            tray_menu.addAction("Thoát AirTeach AI", self.close)
+            self.tray_icon.setContextMenu(tray_menu)
+            self.tray_icon.show()
 
         self._autohide_restore_timer = QTimer(self)
         self._autohide_restore_timer.setSingleShot(True)
@@ -7165,6 +7291,13 @@ class AirTeachMainWindow(QMainWindow):
     def eventFilter(self, watched, event) -> bool:
         from PySide6.QtCore import QEvent
 
+        if (
+            not self._shutting_down
+            and hasattr(self, "mode_stack")
+            and watched is self.mode_stack
+            and event.type() == QEvent.Type.Resize
+        ):
+            self._reposition_studio_overlays()
         if (
             not self._shutting_down
             and self.stack.currentIndex() == 1
@@ -7545,7 +7678,7 @@ class AirTeachMainWindow(QMainWindow):
 
         cam_opt_row = QHBoxLayout()
         cam_opt_row.setSpacing(5)
-        self.hdr_chk = QCheckBox("Auto-HDR")
+        self.hdr_chk = QCheckBox("Cân bằng sáng tự động")
         self.hdr_chk.setChecked(True)
         self.hdr_chk.toggled.connect(self._on_toggle_hdr)
         cam_opt_row.addWidget(self.hdr_chk)
@@ -7591,10 +7724,10 @@ class AirTeachMainWindow(QMainWindow):
 
         cv_failopen_row = QHBoxLayout()
         cv_failopen_row.setSpacing(6)
-        self.teacher_lock_chk = QCheckBox("Teacher Lock")
+        self.teacher_lock_chk = QCheckBox("Khóa theo giáo viên")
         self.teacher_lock_chk.setChecked(bool(self.cam_worker.teacher_lock_enabled))
         self.teacher_lock_chk.setToolTip(
-            "Chỉ lọc tay người khác khi có >=2 người; tự động Bypass khi 1 người hoặc Pose chưa nhận."
+            "Chỉ ưu tiên theo dõi tay giáo viên khi trong lớp có nhiều người đứng trước máy ảnh."
         )
         self.teacher_lock_chk.toggled.connect(self._on_toggle_teacher_lock)
         cv_failopen_row.addWidget(self.teacher_lock_chk)
@@ -7662,7 +7795,7 @@ class AirTeachMainWindow(QMainWindow):
         l_layout.addStretch(1)
 
         vu_hdr = QHBoxLayout()
-        vu_hdr.addWidget(QLabel("Mic VU Meter"))
+        vu_hdr.addWidget(QLabel("Mức âm thanh Micro"))
         vu_hdr.addStretch(1)
         self.vu_lbl = QLabel("-60.0 dB")
         self.vu_lbl.setStyleSheet(f"color: {SECONDARY_TEAL}; font-weight: 700; font-size: 11px;")
@@ -7684,6 +7817,9 @@ class AirTeachMainWindow(QMainWindow):
         center_vbox.setContentsMargins(0, 0, 0, 0)
         center_vbox.setSpacing(0)
 
+        self.mode_stack = QStackedWidget()
+        self.mode_stack.installEventFilter(self)
+
         self.canvas = SmartboardCanvas()
         self.canvas.region_cropped_for_ai.connect(self._on_region_cropped_for_ai)
         self.canvas.lasso_action_requested.connect(self._on_lasso_quick_action)
@@ -7695,7 +7831,22 @@ class AirTeachMainWindow(QMainWindow):
         self.canvas.mini_hud.calibrate_clicked.connect(self._on_quick_calibration_3s)
         self.canvas.mini_hud.gesture_map_clicked.connect(self._on_show_gesture_cheat_sheet)
         self.canvas.mini_hud.close_clicked.connect(lambda: self._set_mini_hud_visible(False))
-        center_vbox.addWidget(self.canvas, stretch=1)
+        self.mode_stack.addWidget(self.canvas)
+
+        self.ar_3d_viewport = AR3DGeometryViewport(self.mode_stack)
+        self.mode_stack.addWidget(self.ar_3d_viewport)
+        center_vbox.addWidget(self.mode_stack, stretch=1)
+
+        # Floating Bottom Teacher Controls: 4-Mode Dock + Subtle Voice Status & Command Input Overlay
+        self.mode_floating_dock = CollapsibleFloatingDock(self.mode_stack, initial_mode=AppWorkMode.WHITEBOARD)
+        self.mode_floating_dock.mode_changed.connect(self._on_work_mode_changed)
+        self.mode_floating_dock.geometry_action.connect(self._dispatch_voice_command)
+        self.mode_floating_dock.collapsed_changed.connect(lambda _c: self._reposition_studio_overlays())
+        self.mode_floating_dock.raise_()
+
+        self.voice_status_bar = VoiceStatusOverlayBar(self.mode_stack)
+        self.voice_status_bar.raise_()
+        QTimer.singleShot(0, self._reposition_studio_overlays)
 
         # Compact Floating Toolbar for Transparent Desktop Overlay Mode (hidden in normal Studio mode)
         self.overlay_exit_bar = QFrame(self.canvas)
@@ -7767,7 +7918,7 @@ class AirTeachMainWindow(QMainWindow):
         ai_hdr.addWidget(ai_title)
         ai_hdr.addStretch(1)
 
-        self.change_key_btn = QPushButton("API Key")
+        self.change_key_btn = QPushButton("Khóa kết nối")
         self.change_key_btn.setFixedHeight(24)
         self.change_key_btn.clicked.connect(
             lambda: self.api_key_frame.setVisible(not self.api_key_frame.isVisible())
@@ -7804,7 +7955,7 @@ class AirTeachMainWindow(QMainWindow):
         input_row.setSpacing(4)
         self.api_key_edit = QLineEdit(self.api_key if self.api_key_state.source == "ui" else "")
         self.api_key_edit.setEchoMode(QLineEdit.Password)
-        self.api_key_edit.setPlaceholderText("1 hoặc nhiều Gemini API Key (cách nhau dấu ; hoặc ,)...")
+        self.api_key_edit.setPlaceholderText("Dán khóa kết nối trợ lý đám mây dự phòng...")
         self.show_key_btn = QPushButton("Hiện")
         self.show_key_btn.setFixedWidth(44)
         self.show_key_btn.clicked.connect(self._on_toggle_show_api_key)
@@ -7820,13 +7971,13 @@ class AirTeachMainWindow(QMainWindow):
         )
         save_key_btn.clicked.connect(self._on_save_api_key)
 
-        self.test_api_btn = QPushButton("Test API")
+        self.test_api_btn = QPushButton("Kiểm tra")
         self.test_api_btn.setStyleSheet(
             f"background: {SECONDARY_TEAL}; color: {BG_DARK}; border-radius: 5px; padding: 4px 8px; font-weight: 700;"
         )
         self.test_api_btn.clicked.connect(self._on_test_api_connection)
 
-        del_key_btn = QPushButton("Xóa Key")
+        del_key_btn = QPushButton("Xóa khóa")
         del_key_btn.setStyleSheet(
             f"background: {ALERT_ROSE}; color: {TEXT_LIGHT}; border-radius: 5px; padding: 4px 8px; font-weight: 700;"
         )
@@ -7868,9 +8019,9 @@ class AirTeachMainWindow(QMainWindow):
         scan_local_btn = QPushButton("Quét Local")
         scan_local_btn.setFixedHeight(26)
         scan_local_btn.clicked.connect(self._on_discover_local_ai)
-        local_mgr_dock_btn = QPushButton("Kho Model Local (GGUF Hub)")
+        local_mgr_dock_btn = QPushButton("Quản lý Trợ lý Ngoại tuyến")
         local_mgr_dock_btn.setFixedHeight(26)
-        local_mgr_dock_btn.setToolTip("Tải model GGUF từ HuggingFace / GitHub & chuyển chế độ AI")
+        local_mgr_dock_btn.setToolTip("Tải gói trợ lý giọng nói & trí tuệ nhân tạo chạy không cần mạng")
         local_mgr_dock_btn.clicked.connect(self._on_open_local_ai_manager)
         local_btn_row.addWidget(scan_local_btn)
         local_btn_row.addWidget(local_mgr_dock_btn, stretch=1)
@@ -8242,7 +8393,118 @@ class AirTeachMainWindow(QMainWindow):
         self.teacher_name_lbl.setText(f"GV: {user.get('full_name', 'Giáo viên')}")
         self.cam_worker.resume_camera_hardware()
         self._start_audio_stream()
+        if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            try:
+                self.voice_controller.start()
+            except Exception as exc:
+                _LOGGER.warning("Voice controller start note: %s", exc)
         self.stack.setCurrentIndex(1)
+        self._reposition_studio_overlays()
+
+    def _reposition_studio_overlays(self) -> None:
+        if not hasattr(self, "mode_stack") or not hasattr(self, "mode_floating_dock"):
+            return
+        w = max(320, self.mode_stack.width())
+        h = max(240, self.mode_stack.height())
+        self.voice_status_bar.adjustSize()
+        vw = min(w - 24, max(440, min(680, w - 40)))
+        vh = self.voice_status_bar.sizeHint().height()
+        vx = max(12, (w - vw) // 2)
+        vy = max(8, h - vh - 10)
+        self.voice_status_bar.setGeometry(vx, vy, vw, vh)
+
+        self.mode_floating_dock.adjustSize()
+        dw = min(w - 24, self.mode_floating_dock.sizeHint().width())
+        dh = self.mode_floating_dock.sizeHint().height()
+        dx = max(12, (w - dw) // 2)
+        dy = max(8, vy - dh - 8)
+        self.mode_floating_dock.setGeometry(dx, dy, dw, dh)
+        self.mode_floating_dock.raise_()
+        self.voice_status_bar.raise_()
+
+    def _on_work_mode_changed(self, mode_value: str) -> None:
+        try:
+            mode = AppWorkMode.coerce(mode_value)
+        except ValueError:
+            mode = AppWorkMode.WHITEBOARD
+        self.active_work_mode = mode
+        if hasattr(self, "mode_floating_dock"):
+            self.mode_floating_dock.set_mode(mode, emit_signal=False)
+        if mode in (AppWorkMode.GEOMETRY_3D, AppWorkMode.NEON_STRINGS):
+            self.mode_stack.setCurrentWidget(self.ar_3d_viewport)
+            self.ar_3d_viewport.set_neon_strings_mode(mode == AppWorkMode.NEON_STRINGS)
+        else:
+            self.mode_stack.setCurrentWidget(self.canvas)
+            if mode == AppWorkMode.DOCUMENT and not self.canvas.slides:
+                self.canvas.show_gesture_toast("Chọn 'Mở Tài Liệu' để trình chiếu bài giảng PDF / PowerPoint / Word", duration_ms=1800.0)
+        self._reposition_studio_overlays()
+
+    def _on_push_to_talk_triggered(self) -> None:
+        if hasattr(self, "voice_controller"):
+            self.voice_controller.trigger_push_to_talk()
+
+    def _on_keyboard_voice_command(self, text: str) -> None:
+        if hasattr(self, "voice_controller") and text.strip():
+            self.voice_controller.process_text_command(text, from_keyboard=True)
+
+    def _on_voice_command_executed_feedback(self, _cmd: Dict[str, Any], feedback_vi: str) -> None:
+        if feedback_vi and hasattr(self, "voice_status_bar"):
+            self.voice_status_bar.show_confirmation_toast(feedback_vi)
+
+    def _on_voice_device_notice(self, message_vi: str) -> None:
+        if message_vi and hasattr(self, "voice_status_bar"):
+            self.voice_status_bar.show_device_notice(message_vi)
+        if message_vi and hasattr(self, "canvas"):
+            self.canvas.show_gesture_toast(message_vi, duration_ms=2400.0)
+
+    def _dispatch_voice_command(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
+        """Dispatch structured voice/dock commands to Studio mode, 3D AR Viewport, or Whiteboard."""
+        action = str(cmd.get("action") or "").strip().upper()
+        params = dict(cmd.get("params") or {})
+        if action == "SWITCH_MODE":
+            raw_mode = str(params.get("mode") or "WHITEBOARD").upper()
+            if raw_mode == "DRAW":
+                self._on_work_mode_changed(AppWorkMode.WHITEBOARD.value)
+                self._set_tool("PEN")
+            elif raw_mode in ("GEOMETRY_3D", "WHITEBOARD", "DOCUMENT", "NEON_STRINGS"):
+                self._on_work_mode_changed(raw_mode)
+            return {"ok": True, "action": action, "message_vi": f"Đã chuyển sang chế độ {self.active_work_mode.label_vi}."}
+
+        if action == "TOGGLE_CAMERA_DIM":
+            enabled = bool(params.get("enabled", True))
+            self.ar_3d_viewport.set_camera_dim_alpha(0.45 if enabled else 0.0)
+            return {"ok": True, "action": action, "message_vi": "Đã cập nhật độ dịu nền máy ảnh."}
+
+        geo_actions = {
+            "CYCLE_SOLID", "SET_SOLID", "ADD_SPHERE", "REMOVE_SPHERE", "SCALE_SPHERE", "MOVE_SPHERE",
+            "ADD_PLANE", "MOVE_PLANE", "TILT_PLANE", "DEFINE_PLANE_3PTS", "REMOVE_PLANE",
+            "FILL_CROSS_SECTION", "ADD_MIDPOINT", "ADD_RATIO_POINT", "ADD_CENTROID",
+            "CONNECT_SEGMENT", "ADD_INFINITE_LINE", "EXTEND_EDGE", "REMOVE_ELEMENT",
+            "ROTATE_VIEW", "STOP_VIEW", "ZOOM_VIEW",
+        }
+        if action in geo_actions:
+            if action not in ("ROTATE_VIEW", "STOP_VIEW", "ZOOM_VIEW") or self.active_work_mode in (AppWorkMode.GEOMETRY_3D, AppWorkMode.NEON_STRINGS):
+                if self.active_work_mode not in (AppWorkMode.GEOMETRY_3D, AppWorkMode.NEON_STRINGS):
+                    self._on_work_mode_changed(AppWorkMode.GEOMETRY_3D.value)
+                return self.ar_3d_viewport.apply_command(cmd)
+            if action == "ZOOM_VIEW":
+                factor = float(params.get("factor", 1.15))
+                self.canvas.apply_zoom_factor(factor, None)
+                return {"ok": True, "action": action, "message_vi": "Đã thu phóng bảng."}
+
+        if action == "NEXT_SLIDE":
+            self._on_next_slide()
+            return {"ok": True, "action": action, "message_vi": "Đã chuyển sang trang tiếp theo."}
+        if action == "PREV_SLIDE":
+            self._on_prev_slide()
+            return {"ok": True, "action": action, "message_vi": "Đã quay lại trang trước."}
+        if action == "UNDO":
+            self._on_hotkey_undo()
+            return {"ok": True, "action": action, "message_vi": "Đã hoàn tác thao tác vừa rồi."}
+        if action == "CLEAR_BOARD":
+            self.canvas.clear_slide_ink()
+            return {"ok": True, "action": action, "message_vi": "Đã xóa sạch nét vẽ trên bảng."}
+        return {"ok": False, "action": action, "message_vi": ""}
 
     def _on_logout(self) -> None:
         # Release webcam and microphone hardware cleanly when logging out
@@ -8494,9 +8756,69 @@ class AirTeachMainWindow(QMainWindow):
         elif qimg is not None:
             scaled = qimg.scaled(248, 158, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             self.pip_cam_lbl.setPixmap(QPixmap.fromImage(scaled))
+            if self.active_work_mode in (AppWorkMode.GEOMETRY_3D, AppWorkMode.NEON_STRINGS):
+                self.ar_3d_viewport.set_camera_frame(qimg)
         else:
             self.pip_cam_lbl.setPixmap(QPixmap())
             self.pip_cam_lbl.setText("Chưa kết nối Webcam")
+
+        # Update 3D AR Viewport hands & 2-hand 3D orbit/zoom/Neon strings when active
+        if self.active_work_mode in (AppWorkMode.GEOMETRY_3D, AppWorkMode.NEON_STRINGS):
+            l_hand = pkt.get("left_hand")
+            r_hand = pkt.get("right_hand")
+            l_lm = l_hand.get("lm") if isinstance(l_hand, dict) else None
+            r_lm = r_hand.get("lm") if isinstance(r_hand, dict) else None
+            fsm_tag = str(pkt.get("pose_tag") or pkt.get("gesture") or "HOVER")
+            if l_lm is not None and r_lm is not None:
+                inter_raw = compute_3d_hand_interaction_fast(l_lm, r_lm, self._ar3d_hand_state_json, 0.016)
+                if inter_raw:
+                    try:
+                        inter = json.loads(inter_raw)
+                        self._ar3d_hand_state_json = json.dumps(inter.get("next_state") or {})
+                        imode = str(inter.get("mode") or "")
+                        if imode == "TWO_HAND_ORBIT_3D":
+                            fsm_tag = "ROTATE_3D"
+                            self.ar_3d_viewport.apply_command({
+                                "action": "ROTATE_VIEW",
+                                "params": {
+                                    "yaw_deg": float(inter.get("orbit_yaw_deg") or 0.0),
+                                    "pitch_deg": float(inter.get("orbit_pitch_deg") or 0.0),
+                                },
+                            })
+                        elif imode == "TWO_HAND_ZOOM_3D":
+                            fsm_tag = "ROTATE_3D"
+                            sf = float(inter.get("scale_factor") or 1.0)
+                            if abs(sf - 1.0) > 1e-3:
+                                self.ar_3d_viewport.apply_command({"action": "ZOOM_VIEW", "params": {"factor": sf}})
+                    except Exception as exc:
+                        _LOGGER.debug("3D hand interaction parse note: %s", exc)
+            self.ar_3d_viewport.update_hands(
+                l_lm,
+                r_lm,
+                fsm_tag,
+                cam_size=(float(pkt.get("cam_w") or 640), float(pkt.get("cam_h") or 480)),
+            )
+
+        # Gesture Mic Tap: pointing/pinching onto the VoiceStatusOverlayBar Mic icon wakes voice assistant
+        cn_mic = pkt.get("cursor_norm")
+        if cn_mic is not None and hasattr(self, "voice_status_bar") and hasattr(self, "mode_stack"):
+            now_t = time.monotonic()
+            if now_t - self._last_mic_gesture_tap_t >= 1.2:
+                mw = float(max(1, self.mode_stack.width()))
+                mh = float(max(1, self.mode_stack.height()))
+                mx, my = map_landmark_to_canvas_fast(
+                    float(cn_mic[0]),
+                    float(cn_mic[1]),
+                    float(pkt.get("cam_w") or mw),
+                    float(pkt.get("cam_h") or mh),
+                    mw,
+                    mh,
+                    mirror=bool(pkt.get("mirror", False)),
+                    dpi_scale=1.0,
+                )
+                if self.voice_status_bar.hit_test_mic_point(QPointF(mx, my)):
+                    self._last_mic_gesture_tap_t = now_t
+                    self.voice_controller.trigger_gesture_mic_tap()
 
         luma = float(light.get("mean_luma") or 0.0)
         sharp = float(light.get("laplacian_var") or 0.0)
@@ -8930,20 +9252,12 @@ class AirTeachMainWindow(QMainWindow):
             self.toggle_ai_btn.setChecked(vis)
 
     def _on_open_local_ai_manager(self) -> None:
-        mode_map = {
-            AiRoutingMode.LOCAL: "local_only",
-            AiRoutingMode.CLOUD: "cloud_only",
-            AiRoutingMode.HYBRID: "hybrid",
-        }
-        dlg = LocalAiManagerDialog(
-            current_routing_mode=mode_map.get(self.local_ai_manager.routing_mode, "hybrid"),
-            active_gguf_path=self.active_gguf_path,
-            local_provider=self.local_ai_manager.active_provider or "Ollama",
-            local_model=self.local_ai_manager.active_model or "",
-            parent=self,
-        )
-        dlg.settings_applied.connect(self._on_local_ai_settings_applied)
+        dlg = TeacherAiManagerDialog(model_manager=self.model_manager, parent=self)
         dlg.exec()
+        self.api_key_state = resolve_api_key_layered()
+        self.api_key = self.api_key_state.key
+        self._refresh_api_key_ui()
+        self._refresh_status_pill()
 
     def _on_local_ai_settings_applied(self, data: Dict[str, Any]) -> None:
         rm = str(data.get("routing_mode") or "hybrid")
@@ -9945,14 +10259,19 @@ class AirTeachMainWindow(QMainWindow):
         ):
             return
         cfg = load_ui_api_settings()
+        if should_show_first_run_wizard(cfg):
+            wiz = FirstRunTeacherWizard(
+                parent=self,
+                settings_dict=cfg,
+                on_save_settings=lambda updated: save_ui_api_settings(
+                    first_run_wizard_done=bool(updated.get("first_run_wizard_done", True)),
+                    onboarding_skipped=bool(updated.get("onboarding_skipped", False)),
+                ),
+            )
+            wiz.request_download_tier.connect(lambda _tier: self._on_open_local_ai_manager())
+            wiz.exec()
+            return
         needs_tour = str(cfg.get("tour_completed", "")).lower() not in ("true", "1")
-        if not self.api_key and str(cfg.get("onboarding_skipped", "")).lower() not in ("true", "1"):
-            dlg = ApiKeyOnboardingDialog(self)
-            if dlg.exec() == QDialog.Accepted and dlg.saved_key:
-                self.api_key_state = resolve_api_key_layered(dlg.saved_key)
-                self.api_key = self.api_key_state.key
-                self.api_key_edit.setText(self.api_key)
-                self._refresh_api_key_ui(status=ApiConnectionStatus.CONNECTED)
         if needs_tour:
             self.start_spotlight_tour(0)
 
@@ -9991,6 +10310,21 @@ class AirTeachMainWindow(QMainWindow):
         except Exception as exc:
             _LOGGER.debug("Final session auto-save note: %s", exc)
         self._stop_audio_stream()
+        try:
+            if hasattr(self, "voice_controller") and self.voice_controller is not None:
+                self.voice_controller.stop()
+        except Exception as exc:
+            _LOGGER.warning("voice_controller stop note: %s", exc)
+        try:
+            if hasattr(self, "model_manager") and self.model_manager is not None:
+                self.model_manager.shutdown()
+        except Exception as exc:
+            _LOGGER.warning("model_manager shutdown note: %s", exc)
+        try:
+            if getattr(self, "tray_icon", None) is not None:
+                self.tray_icon.hide()
+        except Exception as exc:
+            _LOGGER.debug("tray_icon hide note: %s", exc)
         try:
             self.local_ai_manager.shutdown()
         except Exception as exc:

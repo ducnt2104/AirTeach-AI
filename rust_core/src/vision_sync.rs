@@ -523,3 +523,301 @@ pub fn apply_dpi_deadzone_rs(
         coords_are_physical,
     )
 }
+
+#[inline(always)]
+fn pixel_luma(frame: &[u8], off: usize, channels: usize) -> u8 {
+    if channels >= 3 {
+        let c0 = frame[off] as u32;
+        let c1 = frame[off + 1] as u32;
+        let c2 = frame[off + 2] as u32;
+        // Balanced Rec.601-compatible luma (green dominates; works cleanly for both RGB and BGR)
+        ((77 * c0 + 150 * c1 + 29 * c2) >> 8).min(255) as u8
+    } else {
+        frame[off]
+    }
+}
+
+/// Fast single-pass GIL-free camera frame preprocessing:
+/// - Optional horizontal mirror flip
+/// - Global luminance percentile diagnosis (`LOW_LIGHT` | `BACKLIT` | `GLARE` | `LOW_CONTRAST` | `NORMAL`)
+/// - Tile-based CLAHE (clip limit + uniform redistribution + bilinear tile interpolation)
+/// - Adaptive (or caller-specified) gamma LUT
+pub fn preprocess_camera_frame_core(
+    frame_bytes: &[u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+    mirror_flip: bool,
+    enable_clahe: bool,
+    gamma: f64,
+) -> (Vec<u8>, String, f64) {
+    if width == 0 || height == 0 || channels == 0 {
+        return (frame_bytes.to_vec(), "NORMAL".to_string(), 1.0);
+    }
+    let row_bytes = match width.checked_mul(channels) {
+        Some(v) => v,
+        None => return (frame_bytes.to_vec(), "NORMAL".to_string(), 1.0),
+    };
+    let expected_len = match height.checked_mul(row_bytes) {
+        Some(v) => v,
+        None => return (frame_bytes.to_vec(), "NORMAL".to_string(), 1.0),
+    };
+    if frame_bytes.len() < expected_len {
+        return (frame_bytes.to_vec(), "NORMAL".to_string(), 1.0);
+    }
+
+    let do_clahe = enable_clahe && width >= 8 && height >= 8;
+    let tiles_x: usize = if do_clahe {
+        (width / 80).clamp(2, 8)
+    } else {
+        1
+    };
+    let tiles_y: usize = if do_clahe {
+        (height / 60).clamp(2, 8)
+    } else {
+        1
+    };
+
+    let mut out = vec![0u8; expected_len];
+    let mut global_hist = [0u32; 256];
+    let mut luma_sum: u64 = 0;
+    let pixel_count: u64 = (width as u64) * (height as u64);
+
+    let mut tile_hists: Vec<[u32; 256]> = if do_clahe {
+        vec![[0u32; 256]; tiles_x * tiles_y]
+    } else {
+        Vec::new()
+    };
+    let mut tile_counts: Vec<u32> = if do_clahe {
+        vec![0u32; tiles_x * tiles_y]
+    } else {
+        Vec::new()
+    };
+
+    // Pass 1: Mirror flip (or copy) + global & tile luminance histograms simultaneously
+    for y in 0..height {
+        let row_off = y * row_bytes;
+        let ty = if do_clahe {
+            ((y * tiles_y) / height).min(tiles_y - 1)
+        } else {
+            0
+        };
+        for x in 0..width {
+            let src_x = if mirror_flip { width - 1 - x } else { x };
+            let src_off = row_off + src_x * channels;
+            let dst_off = row_off + x * channels;
+            out[dst_off..dst_off + channels]
+                .copy_from_slice(&frame_bytes[src_off..src_off + channels]);
+
+            let lum = pixel_luma(&out, dst_off, channels) as usize;
+            global_hist[lum] += 1;
+            luma_sum += lum as u64;
+            if do_clahe {
+                let tx = ((x * tiles_x) / width).min(tiles_x - 1);
+                let tidx = ty * tiles_x + tx;
+                tile_hists[tidx][lum] += 1;
+                tile_counts[tidx] += 1;
+            }
+        }
+    }
+
+    // Diagnose classroom lighting from global histogram
+    let mean_luma = (luma_sum as f64) / (pixel_count.max(1) as f64);
+    let p5_rank = ((pixel_count as f64) * 0.05).ceil() as u64;
+    let p95_rank = ((pixel_count as f64) * 0.95).ceil() as u64;
+    let mut cum: u64 = 0;
+    let mut p5 = 0.0_f64;
+    let mut p95 = 255.0_f64;
+    let mut found_p5 = false;
+    for (val, &c) in global_hist.iter().enumerate() {
+        cum += c as u64;
+        if !found_p5 && cum >= p5_rank.max(1) {
+            p5 = val as f64;
+            found_p5 = true;
+        }
+        if cum >= p95_rank.max(1) {
+            p95 = val as f64;
+            break;
+        }
+    }
+    let span = (p95 - p5).max(1.0);
+    let is_low_light = mean_luma < 78.0;
+    let is_glare = p95 > 234.0;
+    let is_backlit = is_glare && (p5 < 52.0 || mean_luma < 112.0);
+    let is_low_contrast = span < 62.0;
+
+    let lighting_mode = if is_low_light {
+        "LOW_LIGHT"
+    } else if is_backlit {
+        "BACKLIT"
+    } else if is_glare {
+        "GLARE"
+    } else if is_low_contrast {
+        "LOW_CONTRAST"
+    } else {
+        "NORMAL"
+    };
+
+    let effective_gamma = if gamma.is_finite() && gamma > 0.05 {
+        gamma.clamp(0.25, 3.0)
+    } else {
+        match lighting_mode {
+            "LOW_LIGHT" => (0.50 + 0.38 * (mean_luma / 78.0)).clamp(0.48, 0.88),
+            "BACKLIT" => (0.64 + 0.18 * (mean_luma / 112.0)).clamp(0.62, 0.85),
+            "GLARE" => (1.08 + ((mean_luma - 175.0).max(0.0) / 180.0)).clamp(1.06, 1.32),
+            "LOW_CONTRAST" => 0.94,
+            _ => 1.0,
+        }
+    };
+
+    let use_gamma_lut = (effective_gamma - 1.0).abs() > 1e-4;
+    let mut gamma_lut = [0u8; 256];
+    let rolloff_knee = if lighting_mode == "BACKLIT" || lighting_mode == "GLARE" {
+        200.0
+    } else {
+        256.0
+    };
+    for (i, slot) in gamma_lut.iter_mut().enumerate() {
+        let mut v = i as f64;
+        if v > rolloff_knee {
+            v = rolloff_knee + (v - rolloff_knee) * 0.55;
+        }
+        if use_gamma_lut {
+            v = (v / 255.0).clamp(0.0, 1.0).powf(effective_gamma) * 255.0;
+        }
+        *slot = v.round().clamp(0.0, 255.0) as u8;
+    }
+
+    if !do_clahe {
+        if use_gamma_lut || rolloff_knee < 255.0 {
+            // Apply LUT to color/luma channels only (alpha channel of BGRA/RGBA stays untouched)
+            let color_ch = channels.min(3);
+            for px in out.chunks_exact_mut(channels) {
+                for b in px.iter_mut().take(color_ch) {
+                    *b = gamma_lut[*b as usize];
+                }
+            }
+        }
+        return (out, lighting_mode.to_string(), effective_gamma);
+    }
+
+    // Build tile-based CLAHE CDF lookup tables (Zuiderveld clip & redistribute)
+    let clip_factor = match lighting_mode {
+        "LOW_LIGHT" | "BACKLIT" | "LOW_CONTRAST" => 2.6,
+        _ => 1.9,
+    };
+    let mut tile_luts = vec![[0u8; 256]; tiles_x * tiles_y];
+    for tidx in 0..(tiles_x * tiles_y) {
+        let total = tile_counts[tidx].max(1);
+        let clip_limit = (((total as f64) / 256.0) * clip_factor)
+            .ceil()
+            .max(2.0) as u32;
+        let mut hist = tile_hists[tidx];
+        let mut excess: u32 = 0;
+        for bin in hist.iter_mut() {
+            if *bin > clip_limit {
+                excess += *bin - clip_limit;
+                *bin = clip_limit;
+            }
+        }
+        let avg_inc = excess / 256;
+        let rem = (excess % 256) as usize;
+        for (i, bin) in hist.iter_mut().enumerate() {
+            *bin += avg_inc + if i < rem { 1 } else { 0 };
+        }
+        let mut cdf: u32 = 0;
+        let mut cdf_min: u32 = 0;
+        for (i, &c) in hist.iter().enumerate() {
+            cdf += c;
+            if cdf_min == 0 && cdf > 0 {
+                cdf_min = cdf;
+            }
+            let denom = total.saturating_sub(cdf_min).max(1);
+            let mapped = (((cdf.saturating_sub(cdf_min)) as f64) * 255.0 / (denom as f64))
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            tile_luts[tidx][i] = mapped;
+        }
+    }
+
+    // Blend strength: stronger in challenging classroom lighting, balanced in normal light
+    let clahe_blend: f32 = match lighting_mode {
+        "LOW_LIGHT" | "BACKLIT" | "LOW_CONTRAST" => 0.72,
+        "GLARE" => 0.45,
+        _ => 0.42,
+    };
+
+    // Pass 2: Bilinear CLAHE luminance remapping + adaptive gamma LUT
+    let tile_w_f = (width as f32) / (tiles_x as f32);
+    let tile_h_f = (height as f32) / (tiles_y as f32);
+
+    for y in 0..height {
+        let fy = ((y as f32 + 0.5) / tile_h_f) - 0.5;
+        let ty0 = (fy.floor().max(0.0) as usize).min(tiles_y - 1);
+        let ty1 = (ty0 + 1).min(tiles_y - 1);
+        let wy = (fy - (ty0 as f32)).clamp(0.0, 1.0);
+        let wy_inv = 1.0 - wy;
+        let row_off = y * row_bytes;
+
+        for x in 0..width {
+            let fx = ((x as f32 + 0.5) / tile_w_f) - 0.5;
+            let tx0 = (fx.floor().max(0.0) as usize).min(tiles_x - 1);
+            let tx1 = (tx0 + 1).min(tiles_x - 1);
+            let wx = (fx - (tx0 as f32)).clamp(0.0, 1.0);
+            let wx_inv = 1.0 - wx;
+
+            let off = row_off + x * channels;
+            let old_lum = pixel_luma(&out, off, channels) as usize;
+            let v00 = tile_luts[ty0 * tiles_x + tx0][old_lum] as f32;
+            let v10 = tile_luts[ty0 * tiles_x + tx1][old_lum] as f32;
+            let v01 = tile_luts[ty1 * tiles_x + tx0][old_lum] as f32;
+            let v11 = tile_luts[ty1 * tiles_x + tx1][old_lum] as f32;
+            let clahe_lum = (v00 * wx_inv + v10 * wx) * wy_inv + (v01 * wx_inv + v11 * wx) * wy;
+            let blended_lum = (old_lum as f32) * (1.0 - clahe_blend) + clahe_lum * clahe_blend;
+
+            if channels >= 3 {
+                let ratio = if old_lum >= 4 {
+                    (blended_lum / (old_lum as f32)).clamp(0.25, 3.2)
+                } else {
+                    1.0
+                };
+                let lift = if old_lum < 4 {
+                    (blended_lum - old_lum as f32).max(0.0)
+                } else {
+                    0.0
+                };
+                for c in 0..3 {
+                    let scaled = ((out[off + c] as f32) * ratio + lift)
+                        .round()
+                        .clamp(0.0, 255.0) as usize;
+                    out[off + c] = gamma_lut[scaled];
+                }
+            } else {
+                let idx = blended_lum.round().clamp(0.0, 255.0) as usize;
+                out[off] = gamma_lut[idx];
+            }
+        }
+    }
+
+    (out, lighting_mode.to_string(), effective_gamma)
+}
+
+#[pyfunction]
+#[pyo3(signature = (frame_bytes, width, height, channels, mirror_flip = true, enable_clahe = true, gamma = 0.0))]
+#[allow(clippy::too_many_arguments)]
+pub fn preprocess_camera_frame_rs(
+    py: Python<'_>,
+    frame_bytes: &[u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+    mirror_flip: bool,
+    enable_clahe: bool,
+    gamma: f64,
+) -> (Py<PyBytes>, String, f64) {
+    let owned = frame_bytes.to_vec();
+    let (processed, mode, eff_gamma) = py.allow_threads(|| {
+        preprocess_camera_frame_core(&owned, width, height, channels, mirror_flip, enable_clahe, gamma)
+    });
+    (PyBytes::new(py, &processed).unbind(), mode, eff_gamma)
+}

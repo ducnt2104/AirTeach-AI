@@ -1,5 +1,5 @@
 //! Brand Identity & Design System Tokens (`src/ui/brand.rs`):
-//! - Bespoke vector brand mark for `AirTeach AI` by `DNT - Victer` (mirrored from `assets/branding/airteach_logo.svg`)
+//! - Bespoke vector brand mark for `AirTeach AI` by `AIRTEACH AI` (mirrored from `assets/branding/airteach_logo.svg`)
 //! - Unified Dark & Light Design System tokens (colors, spacing, radii, typography)
 //! - Crisp SSAA rasterizer for Windows taskbar/titlebar `IconData`
 //! - Reusable Brand Badge, Corner Attribution Footer & About Modal ("Giới thiệu")
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
 
 pub const APP_BRAND_NAME: &str = "AirTeach AI";
-pub const ORG_BRAND_NAME: &str = "DNT - Victer";
+pub const ORG_BRAND_NAME: &str = "AIRTEACH AI";
 pub const APP_TAGLINE_VI: &str = "Bảng tương tác không chạm & Trợ lý sư phạm AI";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -142,7 +142,7 @@ impl ThemePalette {
     }
 }
 
-/// Resolution-independent vector rendering of the AirTeach AI (DNT - Victer) logo
+/// Resolution-independent vector rendering of the AirTeach AI logo
 /// mirroring `assets/branding/airteach_logo.svg` in any egui UI container.
 pub fn paint_brand_logo(painter: &egui::Painter, center: Pos2, size: f32) {
     let s = size / 128.0;
@@ -378,7 +378,7 @@ pub fn render_brand_corner_footer(ui: &mut egui::Ui, palette: ThemePalette, abou
     });
 }
 
-/// About / Giới thiệu dialog showcasing AirTeach AI & DNT - Victer identity.
+/// About / Giới thiệu dialog showcasing AirTeach AI & AIRTEACH AI identity.
 pub fn render_about_modal(ctx: &egui::Context, open: &mut bool, palette: ThemePalette) {
     if !*open {
         return;
@@ -458,7 +458,7 @@ mod tests {
     fn embedded_svg_logo_is_valid_and_attributes_dnt_victer() {
         assert!(EMBEDDED_LOGO_SVG.contains("<svg"));
         assert!(EMBEDDED_LOGO_SVG.contains("AirTeach AI"));
-        assert!(EMBEDDED_LOGO_SVG.contains("DNT - Victer"));
+        assert!(EMBEDDED_LOGO_SVG.contains("AIRTEACH AI"));
     }
 
     #[test]

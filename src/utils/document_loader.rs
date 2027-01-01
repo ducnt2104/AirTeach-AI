@@ -44,7 +44,7 @@ impl DocumentLoader {
         )
     }
 
-    /// Optional generic tutorial slides (`is_tutorial = true`, author `"DNT - Victer Guide"`).
+    /// Optional generic tutorial slides (`is_tutorial = true`, author `"AirTeach AI Guide"`).
     /// Zero personal names, zero school/class data, hideable or permanently deletable in 1 click.
     pub fn create_tutorial_deck() -> Vec<SlidePage> {
         vec![
@@ -52,7 +52,7 @@ impl DocumentLoader {
                 "Hướng dẫn 1/2 — Thao tác Cử chỉ Không chạm Cơ bản",
                 "Tài liệu hướng dẫn nhanh cho giảng viên mới",
                 "Guide",
-                "DNT - Victer Guide",
+                "AirTeach AI Guide",
                 true,
                 vec![
                     "• Giơ 1 ngón trỏ: Viết / Vẽ nét mực mượt lên bảng (1-Euro Filter + Bézier)".to_string(),
@@ -66,14 +66,14 @@ impl DocumentLoader {
                 "Hướng dẫn 2/2 — Tài liệu & Trợ lý Giảng dạy AI",
                 "Mở Slide PDF/Ảnh cục bộ & lưu bài giảng riêng tư",
                 "Guide",
-                "DNT - Victer Guide",
+                "AirTeach AI Guide",
                 true,
                 vec![
                     "• Nhấn [Mở PDF/Slide] để tải file bài giảng PDF hoặc PNG/JPG từ máy tính".to_string(),
                     "• Nhấn [Ẩn] hoặc [Xóa Hướng dẫn] ở thanh banner trên để ẩn/xóa vĩnh viễn hướng dẫn này".to_string(),
                     "• Nhập Gemini API Key trong Cài đặt để bật Trợ lý Sư phạm & Chữa bài trên bảng".to_string(),
                 ],
-                "AirTeach AI by DNT - Victer — Local-First Privacy Architecture",
+                "AirTeach AI — Local-First Privacy Architecture",
                 [16, 24, 39],
             ),
         ]

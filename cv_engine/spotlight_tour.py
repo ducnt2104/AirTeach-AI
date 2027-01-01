@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 True Interactive Spotlight Tour Overlay (`cv_engine/spotlight_tour.py`)
-for AirTeach AI (DNT - Victer).
+for AirTeach AI.
 
 Renders a live semi-transparent dark backdrop (`QColor(2, 6, 23, 188)`) using
 `QPainterPath` with `Qt.OddEvenFill` (outer window rect minus rounded cutout)
