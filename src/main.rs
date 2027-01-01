@@ -35,7 +35,7 @@ fn main() -> eframe::Result<()> {
         .try_init();
 
     let viewport = egui::ViewportBuilder::default()
-        .with_title("AirTeach AI — DNT - Victer | Interactive Touchless Smartboard & AI Assistant")
+        .with_title("AirTeach AI | Interactive Touchless Smartboard & AI Assistant")
         .with_inner_size([1360.0, 820.0])
         .with_min_inner_size([1024.0, 680.0])
         .with_icon(Arc::new(build_embedded_app_icon()));
@@ -48,7 +48,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "AirTeach AI — DNT - Victer",
+        "AirTeach AI",
         native_options,
         Box::new(move |cc| Ok(Box::new(AirTeachApp::new(cc, launch_instant)))),
     )

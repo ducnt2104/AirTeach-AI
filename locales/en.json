@@ -1,6 +1,6 @@
 {
   "app_name": "AirTeach AI",
-  "organization": "DNT - Victer",
+  "organization": "AirTeach AI",
   "tagline": "Touchless Smartboard • Rust Core & Hybrid Cloud/Local AI",
   "tools": {
     "select": "Select Object (V)",

@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Agentic Whiteboard Protocol (`cv_engine/whiteboard_agent.py`)
-for AirTeach AI (DNT - Victer):
+for AirTeach AI:
 1. Whiteboard Action Protocol (JSON Tool Calling compatible with both Gemini & OpenAI-compatible Local LLMs):
    - `write_on_board({ content, format: "latex" | "text", position: "auto" | {x, y}, fontSize, color })`
    - `solve_on_board({ steps: [...], targetRegion })`

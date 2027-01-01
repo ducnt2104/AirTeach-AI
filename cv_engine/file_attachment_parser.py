@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Vietnamese-Safe File Attachment Parser & MIME Detector
-(`cv_engine/file_attachment_parser.py`) for AirTeach AI (DNT - Victer).
+(`cv_engine/file_attachment_parser.py`) for AirTeach AI.
 
 Capabilities:
 1. `normalize_vietnamese_text`: Canonical Unicode NFC normalization preserving

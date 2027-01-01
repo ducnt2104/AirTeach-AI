@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Built-in Interactive User Guide, 4-Step First-Run Onboarding Tour & Live Gesture Sandbox
-(`cv_engine/user_guide_dialog.py`) for AirTeach AI (DNT - Victer).
+(`cv_engine/user_guide_dialog.py`) for AirTeach AI.
 
 Includes:
 1. `OnboardingTourDialog`: Interactive 4-step first-launch walkthrough with "Không hiện lại" & "Bỏ qua".

@@ -16,7 +16,7 @@ echo   AIRTEACH AI - SETUP ALL ENVIRONMENT LOG (%DATE% %TIME%) >> "%LOG_FILE%"
 echo ============================================================================ >> "%LOG_FILE%"
 
 call :log "============================================================================"
-call :log "  AIRTEACH AI (DNT - Victer) - CAI DAT TOAN BO MOI TRUONG 1-CLICK"
+call :log "  AIRTEACH AI - CAI DAT TOAN BO MOI TRUONG 1-CLICK"
 call :log "============================================================================"
 call :log "Thu muc du an : %REPO_DIR%"
 call :log "File log      : %LOG_FILE%"

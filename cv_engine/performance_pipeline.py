@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Performance Pipeline & Hardware Telemetry (`cv_engine/performance_pipeline.py`)
-for AirTeach AI (DNT - Victer):
+for AirTeach AI:
 1. Detects available Hardware Acceleration delegates (ONNX Runtime DirectML/CUDA/CPU,
    OpenCV OpenCL / multi-threading, MediaPipe XNNPACK/GPU).
 2. Enforces Dynamic Resolution Scaling: caps CV inference dimensions (`<= 640x480`)

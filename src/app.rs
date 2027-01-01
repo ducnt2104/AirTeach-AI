@@ -2,7 +2,7 @@
 //! States: `[Welcome, Auth, Dashboard, LectureMode, Settings]`
 //!
 //! Synthesizes all 4 Workstreams:
-//! - Workstream 1: Brand Identity (`AirTeach AI — DNT - Victer`), Dark/Light Design System tokens,
+//! - Workstream 1: Brand Identity (`AirTeach AI`), Dark/Light Design System tokens,
 //!   High-Contrast Classroom Accessibility Modes, Floating Glassmorphic Toolbar, Dynamic Layout Modes.
 //! - Workstream 2: Async MediaFoundation Camera Lifecycle + `AtomicBool` frame-skipping + One-Euro
 //!   21-landmark smoothing + Distance-Invariant Gesture FSM, 44.1kHz PCM `cpal`/`hound` Audio Recording.
@@ -3254,7 +3254,7 @@ impl AirTeachApp {
                     ui.add_space(6.0);
                     ui.vertical(|ui| {
                         ui.label(
-                            RichText::new("AirTeach AI — Studio Bảng Tương Tác (by DNT - Victer)")
+                            RichText::new("AirTeach AI — Studio Bảng Tương Tác ")
                                 .font(FontId::proportional(21.0))
                                 .strong()
                                 .color(palette.text_primary),
@@ -3436,7 +3436,7 @@ impl AirTeachApp {
                                 ui.vertical(|ui| {
                                     ui.label(
                                         RichText::new(
-                                            "Hướng dẫn Khởi đầu (Tutorial · Tác giả: DNT - Victer Guide)",
+                                            "Hướng dẫn Khởi đầu (Tutorial · Tác giả: AirTeach AI Guide)",
                                         )
                                         .font(FontId::proportional(14.0))
                                         .strong()

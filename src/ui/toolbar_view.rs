@@ -42,7 +42,7 @@ pub fn render_top_toolbar(app: &mut AirTeachApp, ctx: &egui::Context) {
             ui.horizontal_centered(|ui| {
                 // Brand Logo + Quick About trigger
                 if ui_brand_logo(ui, 26.0)
-                    .on_hover_text("AirTeach AI — Sản phẩm của DNT - Victer (Nhấn để xem Giới thiệu)")
+                    .on_hover_text("AirTeach AI — Sản phẩm của AIRTEACH AI (Nhấn để xem Giới thiệu)")
                     .interact(Sense::click())
                     .clicked()
                 {

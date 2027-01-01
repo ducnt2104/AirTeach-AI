@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Industrial 5-Point Aligned 512-D ArcFace / InsightFace / SFace Engine (`cv_engine/face_id.py`)
-for AirTeach AI (DNT - Victer).
+for AirTeach AI.
 
 Strictly implements:
 1. 5-Point Affine Face Alignment (`align_face_5pt_112x112`):

@@ -17,20 +17,35 @@ if not exist "%SystemRoot%\System32\vcruntime140_1.dll" (
     )
 )
 
-rem 2. Uu tien khoi chay file .EXE doc lap neu da dong goi (bo qua neu goi --dev)
+rem 2. Uu tien khoi chay file .EXE doc lap neu da dong goi va moi hon main.py (bo qua neu goi --dev)
 set "USE_DEV=0"
-if /i "%~1"=="--dev" set "USE_DEV=1"
+set "APP_ARGS="
+for %%A in (%*) do (
+    if /i "%%~A"=="--dev" (
+        set "USE_DEV=1"
+    ) else (
+        set "APP_ARGS=!APP_ARGS! %%A"
+    )
+)
 if "!USE_DEV!"=="0" (
     set "TARGET_EXE="
     if exist "%~dp0AirTeachAI.exe" set "TARGET_EXE=%~dp0AirTeachAI.exe"
     if not defined TARGET_EXE if exist "%~dp0dist\AirTeachAI\AirTeachAI.exe" set "TARGET_EXE=%~dp0dist\AirTeachAI\AirTeachAI.exe"
-    if defined TARGET_EXE (
-        echo [OK] Dang mo "%TARGET_EXE%" ...
-        if /i "%~1"=="--smoke-test" (
-            "%TARGET_EXE%" %*
-            exit /b %ERRORLEVEL%
+    if defined TARGET_EXE if exist "%~dp0main.py" (
+        powershell -NoProfile -ExecutionPolicy Bypass -Command "if ((Get-Item -LiteralPath '%~dp0main.py').LastWriteTime -gt (Get-Item -LiteralPath '!TARGET_EXE!').LastWriteTime) { exit 1 } else { exit 0 }" >nul 2>&1
+        if errorlevel 1 (
+            echo [DEV] Phat hien main.py moi hon ban .exe cu, chuyen sang chay ma nguon moi nhat...
+            set "TARGET_EXE="
         )
-        start "" "%TARGET_EXE%" %*
+    )
+    if defined TARGET_EXE (
+        echo [OK] Dang mo "!TARGET_EXE!" ...
+        echo !APP_ARGS! | findstr /i /c:"--smoke-test" >nul 2>&1
+        if not errorlevel 1 (
+            "!TARGET_EXE!" !APP_ARGS!
+            exit /b !ERRORLEVEL!
+        )
+        start "" "!TARGET_EXE!" !APP_ARGS!
         exit /b 0
     )
 )
@@ -65,12 +80,12 @@ if errorlevel 1 (
         if errorlevel 1 if exist "%USERPROFILE%\.cargo\bin\cargo.exe" set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
         where cargo >nul 2>&1
         if not errorlevel 1 (
-            echo [RUST] Dang bien dich toi uu airteach_core_rs (--release)...
+            echo [RUST] Dang bien dich toi uu airteach_core_rs ^(--release^)...
             "!PY_CMD!" -m maturin develop --release --manifest-path "%~dp0rust_core\Cargo.toml"
         )
     )
 )
 
 echo [OK] Dang khoi chay AirTeach AI bang "!PY_CMD!" ...
-"!PY_CMD!" "%~dp0main.py" %*
+"!PY_CMD!" "%~dp0main.py" !APP_ARGS!
 exit /b %ERRORLEVEL%

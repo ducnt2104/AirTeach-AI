@@ -133,7 +133,7 @@ fn main() -> ExitCode {
 
     show_error_dialog(
         "AirTeach AI — Chưa cài đặt môi trường",
-        "Không tìm thấy dist\\AirTeachAI\\AirTeachAI.exe hoặc môi trường .venv.\n\nVui lòng nháy đúp vào \"setup_all.bat\" sau đó \"build_exe.bat\" (hoặc \"auto_setup_and_build.bat\") để cài đặt và đóng gói ứng dụng.",
+        "Không tìm thấy dist\\AirTeachAI\\AirTeachAI.exe hoặc môi trường .venv.\n\nVui lòng nháy đúp vào \"setup_all.bat\" sau đó \"build_exe.bat\" (hoặc \"setup_and_build.bat\") để cài đặt và đóng gói ứng dụng.",
     );
     ExitCode::from(1)
 }

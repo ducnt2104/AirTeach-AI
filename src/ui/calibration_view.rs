@@ -21,7 +21,7 @@ pub fn render_calibration_modal(app: &mut AirTeachApp, ctx: &egui::Context) {
     let mut is_open = app.calibration_modal_open;
     let mut close_requested = false;
 
-    egui::Window::new("Hiệu chỉnh Camera & Nhận diện AI — DNT - Victer")
+    egui::Window::new("Hiệu chỉnh Camera & Nhận diện AI")
         .open(&mut is_open)
         .collapsible(false)
         .resizable(true)

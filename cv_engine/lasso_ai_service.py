@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Smart Lasso-to-AI Service (`cv_engine/lasso_ai_service.py`)
-for AirTeach AI (DNT - Victer):
+for AirTeach AI:
 - Supports both freehand polygon Lasso and rectangular region selection.
 - Computes tight bounding box with configurable 15-20px padding (`DEFAULT_LASSO_PADDING_PX = 18`).
 - Enhances cropped region contrast (grayscale/LAB contrast boost, grid reduction) and scales `<= 1024px`

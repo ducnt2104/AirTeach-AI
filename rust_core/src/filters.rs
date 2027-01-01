@@ -261,6 +261,165 @@ impl RustOneEuroFilter3D {
     }
 }
 
+/// Strictly Causal Dual-Profile One-Euro Filter (Zero Overshoot):
+/// - Pointer Hover Mode: `min_cutoff = 1.2`, `beta = 0.04`, `d_cutoff = 1.0`
+/// - Active Drawing Pen Mode: `min_cutoff = 1.5`, `beta = 0.015`, `d_cutoff = 1.0`
+/// Switches filter profile seamlessly on pen-down / pen-up without resetting filter state
+/// so there is zero step discontinuity and mathematically 0.0 forward overshoot.
+#[pyclass]
+pub struct RustDualProfileOneEuro2D {
+    #[pyo3(get, set)]
+    pub pointer_min_cutoff: f64,
+    #[pyo3(get, set)]
+    pub pointer_beta: f64,
+    #[pyo3(get, set)]
+    pub draw_min_cutoff: f64,
+    #[pyo3(get, set)]
+    pub draw_beta: f64,
+    #[pyo3(get, set)]
+    pub d_cutoff: f64,
+    #[pyo3(get)]
+    pub is_drawing: bool,
+    pub(crate) fx: RustOneEuroFilter1D,
+    pub(crate) fy: RustOneEuroFilter1D,
+}
+
+impl RustDualProfileOneEuro2D {
+    pub fn new_inner(
+        pointer_min_cutoff: f64,
+        pointer_beta: f64,
+        draw_min_cutoff: f64,
+        draw_beta: f64,
+        d_cutoff: f64,
+    ) -> Self {
+        let p_mc = if pointer_min_cutoff.is_finite() && pointer_min_cutoff > 0.0 {
+            pointer_min_cutoff
+        } else {
+            1.2
+        };
+        let p_beta = if pointer_beta.is_finite() && pointer_beta >= 0.0 {
+            pointer_beta
+        } else {
+            0.04
+        };
+        let d_mc = if draw_min_cutoff.is_finite() && draw_min_cutoff > 0.0 {
+            draw_min_cutoff
+        } else {
+            1.5
+        };
+        let d_beta = if draw_beta.is_finite() && draw_beta >= 0.0 {
+            draw_beta
+        } else {
+            0.015
+        };
+        let dc = if d_cutoff.is_finite() && d_cutoff > 0.0 {
+            d_cutoff
+        } else {
+            1.0
+        };
+        Self {
+            pointer_min_cutoff: p_mc,
+            pointer_beta: p_beta,
+            draw_min_cutoff: d_mc,
+            draw_beta: d_beta,
+            d_cutoff: dc,
+            is_drawing: false,
+            fx: RustOneEuroFilter1D::new_inner(p_mc, p_beta, dc),
+            fy: RustOneEuroFilter1D::new_inner(p_mc, p_beta, dc),
+        }
+    }
+
+    pub fn reset_inner(&mut self) {
+        self.is_drawing = false;
+        self.fx.reset_inner();
+        self.fy.reset_inner();
+    }
+
+    pub fn set_pointer_params_inner(&mut self, min_cutoff: f64, beta: f64, d_cutoff: f64) {
+        if min_cutoff.is_finite() && min_cutoff > 0.0 {
+            self.pointer_min_cutoff = min_cutoff;
+        }
+        if beta.is_finite() && beta >= 0.0 {
+            self.pointer_beta = beta;
+        }
+        if d_cutoff.is_finite() && d_cutoff > 0.0 {
+            self.d_cutoff = d_cutoff;
+        }
+    }
+
+    pub fn set_drawing_params_inner(&mut self, min_cutoff: f64, beta: f64, d_cutoff: f64) {
+        if min_cutoff.is_finite() && min_cutoff > 0.0 {
+            self.draw_min_cutoff = min_cutoff;
+        }
+        if beta.is_finite() && beta >= 0.0 {
+            self.draw_beta = beta;
+        }
+        if d_cutoff.is_finite() && d_cutoff > 0.0 {
+            self.d_cutoff = d_cutoff;
+        }
+    }
+
+    pub fn filter_inner(&mut self, x: f64, y: f64, t_sec: f64, is_drawing: bool) -> (f64, f64) {
+        self.is_drawing = is_drawing;
+        let (mc, beta) = if is_drawing {
+            (self.draw_min_cutoff, self.draw_beta)
+        } else {
+            (self.pointer_min_cutoff, self.pointer_beta)
+        };
+        self.fx.min_cutoff = mc;
+        self.fx.beta = beta;
+        self.fx.d_cutoff = self.d_cutoff;
+        self.fy.min_cutoff = mc;
+        self.fy.beta = beta;
+        self.fy.d_cutoff = self.d_cutoff;
+        (self.fx.filter_inner(x, t_sec), self.fy.filter_inner(y, t_sec))
+    }
+}
+
+#[pymethods]
+impl RustDualProfileOneEuro2D {
+    #[new]
+    #[pyo3(signature = (
+        pointer_min_cutoff = 1.2,
+        pointer_beta = 0.04,
+        draw_min_cutoff = 1.5,
+        draw_beta = 0.015,
+        d_cutoff = 1.0
+    ))]
+    fn new(
+        pointer_min_cutoff: f64,
+        pointer_beta: f64,
+        draw_min_cutoff: f64,
+        draw_beta: f64,
+        d_cutoff: f64,
+    ) -> Self {
+        Self::new_inner(
+            pointer_min_cutoff,
+            pointer_beta,
+            draw_min_cutoff,
+            draw_beta,
+            d_cutoff,
+        )
+    }
+
+    fn reset(&mut self) {
+        self.reset_inner();
+    }
+
+    fn set_pointer_params(&mut self, min_cutoff: f64, beta: f64, d_cutoff: f64) {
+        self.set_pointer_params_inner(min_cutoff, beta, d_cutoff);
+    }
+
+    fn set_drawing_params(&mut self, min_cutoff: f64, beta: f64, d_cutoff: f64) {
+        self.set_drawing_params_inner(min_cutoff, beta, d_cutoff);
+    }
+
+    #[pyo3(signature = (x, y, t_sec, is_drawing = false))]
+    fn filter(&mut self, x: f64, y: f64, t_sec: f64, is_drawing: bool) -> (f64, f64) {
+        self.filter_inner(x, y, t_sec, is_drawing)
+    }
+}
+
 /// Zero-Overshoot Velocity-Adaptive Damped One-Euro Tracker for 1:1 natural handwriting.
 /// Eliminates forward overshoot completely (strictly causal convex blend between last state and
 /// filtered measurement) while adapting damping smoothly to finger velocity so strokes neither
@@ -430,6 +589,8 @@ pub struct RustKinematic60HzExtrapolator {
     fx: RustOneEuroFilter1D,
     fy: RustOneEuroFilter1D,
     max_stale_sec: f64,
+    #[pyo3(get, set)]
+    pub precision_lock: bool,
     anchor_xy: Option<(f64, f64)>,
     anchor_t: f64,
     has_anchor: bool,
@@ -446,6 +607,7 @@ impl RustKinematic60HzExtrapolator {
             fx: RustOneEuroFilter1D::new_inner(eff_cutoff, beta, d_cutoff),
             fy: RustOneEuroFilter1D::new_inner(eff_cutoff, beta, d_cutoff),
             max_stale_sec: max_stale_sec.max(0.05),
+            precision_lock: false,
             anchor_xy: None,
             anchor_t: 0.0,
             has_anchor: false,
@@ -539,6 +701,10 @@ impl RustKinematic60HzExtrapolator {
         let elapsed = (t_sec - self.anchor_t).max(0.0);
         if elapsed > self.max_stale_sec {
             return (None, false);
+        }
+        if self.precision_lock {
+            self.last_output = Some(anc);
+            return (Some(anc), false);
         }
         // Causal zero-overshoot critically damped settle along `settle_start -> curr_anc`
         let start = self.settle_start.unwrap_or(anc);

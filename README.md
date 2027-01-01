@@ -1,4 +1,4 @@
-# AirTeach AI (DNT - Victer)
+# AirTeach AI
 
 **Bảng Thông Minh Không Chạm Thế Hệ Mới** — Ứng dụng giảng dạy tương tác chạy cục bộ 60 FPS kết hợp lõi tính toán **Rust Native (`airteach_core_rs` v2.0.0)**, nhận diện cử chỉ **1 Tay & 2 Tay** (MediaPipe Hand Landmarker), bảng vẽ vô tận theo kiến trúc **Object Canvas**, **Bảng Chọn Tròn Chuột Phải 8 hướng + vòng chọn con**, trình chiếu đa định dạng **PDF / PPTX / DOCX / Ảnh**, đính kèm tệp tiếng Việt UTF-8 vào Trợ lý AI và kiến trúc **AI Hybrid (Gemini Cloud Full Model ↔ Local AI GGUF Offline)**.
 
@@ -28,7 +28,7 @@
 - **Trợ lý Sư phạm AI Hybrid (Cloud ↔ Offline):** Hỗ trợ đầy đủ danh mục **Gemini Cloud** (có tự xoay vòng nhiều API Key & fallback) và **Local AI Offline** với kho tải model `.gguf` trực tiếp từ HuggingFace/GitHub có hỗ trợ tạm dừng/tải tiếp (HTTP Range Resume) và kiểm tra SHA-256.
 - **Đính kèm tệp tiếng Việt UTF-8 sạch vào Chatbot:** Đọc `.pdf`, `.docx`, `.pptx`, `.txt`, `.md`, `.csv`, `.json` và hình ảnh có chuẩn hóa Unicode NFC, không lỗi vỡ dấu trên Windows; câu trả lời hỗ trợ Streaming, Markdown Code Block, Bảng biểu, LaTeX và nút *Đưa nội dung lên bảng*.
 - **Onboarding trực quan:** Hướng dẫn **Interactive Spotlight Tour (6 bước)** chiếu sáng từng khu vực giao diện và **Phòng Thử Cử Chỉ (Gesture Sandbox)** phản hồi trực tiếp qua Webcam.
-- **Sẵn sàng máy thi / triển khai thực tế:** Bộ script 1-click (`setup_all.bat`, `build_exe.bat`, `auto_setup_and_build.bat`, `run_airteach.bat`, `Chay_AirTeachAI_AutoFix.bat`) đóng gói độc lập kèm DLL VC++ và cơ chế tự chẩn đoán lỗi.
+- **Sẵn sàng máy thi / triển khai thực tế:** Bộ script 1-click (`setup_all.bat`, `build_exe.bat`, `setup_and_build.bat`, `run_airteach.bat`, `Chay_AirTeachAI_AutoFix.bat`) đóng gói độc lập kèm DLL VC++ và cơ chế tự chẩn đoán lỗi.
 
 ---
 
@@ -237,7 +237,7 @@ Mở nút **🤖 Quản Lý AI Local (Model Hub)** để chuyển 1-click giữa
 | `setup_all.bat` | **Bước 1 — Cài đặt toàn bộ môi trường từ máy trắng:** VC++ 2015–2022 x64, Python 3.11/3.12 x64, Rust/Cargo (`rustup`), `.venv`, `requirements.txt` (retry 3 lần), tải/xác thực MediaPipe models + NotoSans fonts + icons + locales, kiểm tra LibreOffice & MS Office | `setup_all.log` |
 | `build_exe.bat` | **Bước 2 — Biên dịch Rust & Đóng gói `.exe` độc lập:** Kích hoạt `.venv` (tự gọi `setup_all.bat` nếu chưa có), chạy `maturin develop --release` (`lto = true`, `opt-level = 3`, `strip = true`), đóng gói PyInstaller (`AirTeachAI.spec`), cập nhật launcher gốc `AirTeach-AI.exe`, copy launcher vào `dist\AirTeachAI\` và chạy `--smoke-test` | `build_exe.log` |
 | `AirTeach-AI.exe` | **Launcher Native gốc siêu nhẹ (~150 KB):** Tự động khởi chạy `dist\AirTeachAI\AirTeachAI.exe` (hoặc `.venv\Scripts\pythonw.exe main.py`) khi nháy đúp trực tiếp tại thư mục gốc | — |
-| `auto_setup_and_build.bat` | **Gộp 1-Click trọn gói:** Chạy liên hoàn cả cài môi trường + biên dịch Rust + đóng gói `.exe` + smoke test trong 1 lần duy nhất | `setup_build.log` |
+| `setup_and_build.bat` | **Gộp 1-Click trọn gói:** Chạy liên hoàn cả cài môi trường + biên dịch Rust + đóng gói `.exe` + smoke test trong 1 lần duy nhất | — |
 | `run_airteach.bat` | **Khởi chạy nhanh:** Ưu tiên mở `AirTeachAI.exe` độc lập; nếu đang ở chế độ phát triển sẽ tự chạy `.venv\Scripts\python.exe main.py` | — |
 | `Chay_AirTeachAI_AutoFix.bat` | **Launcher bảo vệ Máy Thi / USB:** Tự cài VC++ x64 nếu thiếu, tạo `%APPDATA%\AirTeachAI\`, tự mở quyền Camera Windows, chạy `AirTeachAI.exe` và tự xuất `crash_log.txt` tiếng Việt kèm 60 dòng log cuối nếu có sự cố | `crash_log.txt` |
 
@@ -254,7 +254,7 @@ build_exe.bat
 Hoặc chạy gộp 1 bước:
 
 ```bat
-auto_setup_and_build.bat
+setup_and_build.bat
 ```
 
 ### Triển khai sang Máy Thi / Máy Trình Chiếu
@@ -307,4 +307,4 @@ AirTeach AI **không ghi dữ liệu cấu hình vào `Program Files` hay thư m
 
 ---
 
-**AirTeach AI — DNT - Victer** · *Smartboard Không Chạm, Hiệu Năng Rust, Trình Chiếu Đa Định Dạng & AI Hybrid Sư Phạm.*
+**AirTeach AI** · *Smartboard Không Chạm, Hiệu Năng Rust, Trình Chiếu Đa Định Dạng & AI Hybrid Sư Phạm.*

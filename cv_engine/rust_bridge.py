@@ -9,6 +9,7 @@ back gracefully to pure-Python/NumPy only if the native module is absent.
 from __future__ import annotations
 
 import math
+import threading
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -32,22 +33,305 @@ except Exception as exc:  # pragma: no cover
 Point2D = Tuple[float, float]
 
 
-def make_one_euro_1d(min_cutoff: float = 2.4, beta: float = 6.5, d_cutoff: float = 1.0):
+def make_one_euro_1d(min_cutoff: float = 1.2, beta: float = 0.04, d_cutoff: float = 1.0):
     if HAS_RUST_CORE and hasattr(_rs, "RustOneEuroFilter1D"):
         return _rs.RustOneEuroFilter1D(float(min_cutoff), float(beta), float(d_cutoff))
     return None
 
 
-def make_one_euro_2d(min_cutoff: float = 2.4, beta: float = 6.5, d_cutoff: float = 1.0):
+def make_one_euro_2d(min_cutoff: float = 1.2, beta: float = 0.04, d_cutoff: float = 1.0):
     if HAS_RUST_CORE and hasattr(_rs, "RustOneEuroFilter2D"):
         return _rs.RustOneEuroFilter2D(float(min_cutoff), float(beta), float(d_cutoff))
     return None
 
 
-def make_one_euro_3d(min_cutoff: float = 2.4, beta: float = 6.5, d_cutoff: float = 1.0):
+def make_one_euro_3d(min_cutoff: float = 1.2, beta: float = 0.04, d_cutoff: float = 1.0):
     if HAS_RUST_CORE and hasattr(_rs, "RustOneEuroFilter3D"):
         return _rs.RustOneEuroFilter3D(float(min_cutoff), float(beta), float(d_cutoff))
     return None
+
+
+def make_dual_profile_one_euro_2d(
+    pointer_min_cutoff: float = 1.2,
+    pointer_beta: float = 0.04,
+    draw_min_cutoff: float = 1.5,
+    draw_beta: float = 0.015,
+    d_cutoff: float = 1.0,
+):
+    if HAS_RUST_CORE and hasattr(_rs, "RustDualProfileOneEuro2D"):
+        return _rs.RustDualProfileOneEuro2D(
+            float(pointer_min_cutoff),
+            float(pointer_beta),
+            float(draw_min_cutoff),
+            float(draw_beta),
+            float(d_cutoff),
+        )
+    return None
+
+
+class PythonAtomicFrameSlot:
+    """Pure-Python thread-safe fallback matching `RustAtomicFrameSlot` Frame-Overlay Lock API."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._next_frame_id = 1
+        self._latest_capture_id = 0
+        self._latest_synced_id = 0
+        self._dropped_capture = 0
+        self._dropped_render = 0
+        self._latest_capture: Optional[Tuple[int, int, int, int, int, bytes]] = None
+        self._latest_synced: Optional[Tuple[int, int, int, int, bytes, int, int, str]] = None
+
+    def reset(self) -> None:
+        with self._lock:
+            self._latest_capture_id = 0
+            self._latest_synced_id = 0
+            self._dropped_capture = 0
+            self._dropped_render = 0
+            self._latest_capture = None
+            self._latest_synced = None
+
+    def push_capture_frame(
+        self,
+        frame_bytes: Union[bytes, bytearray, memoryview],
+        width: int,
+        height: int,
+        channels: int,
+        monotonic_timestamp_ns: int,
+    ) -> int:
+        raw = bytes(frame_bytes)
+        with self._lock:
+            fid = self._next_frame_id
+            self._next_frame_id += 1
+            if self._latest_capture is not None:
+                self._dropped_capture += 1
+            self._latest_capture = (
+                fid,
+                int(monotonic_timestamp_ns),
+                int(width),
+                int(height),
+                int(channels),
+                raw,
+            )
+            self._latest_capture_id = fid
+            return fid
+
+    def pull_latest_capture_frame(
+        self,
+        last_processed_id: int,
+    ) -> Optional[Tuple[int, int, int, int, int, bytes]]:
+        with self._lock:
+            if self._latest_capture is None or self._latest_capture[0] <= int(last_processed_id):
+                return None
+            frame = self._latest_capture
+            self._latest_capture = None
+            return frame
+
+    def publish_synced_pair(
+        self,
+        frame_id: int,
+        monotonic_timestamp_ns: int,
+        cam_w: int,
+        cam_h: int,
+        preview_rgb: Union[bytes, bytearray, memoryview],
+        preview_w: int,
+        preview_h: int,
+        metadata_json: str = "{}",
+        landmarks_frame_id: Optional[int] = None,
+    ) -> bool:
+        fid = int(frame_id)
+        lm_fid = fid if landmarks_frame_id is None else int(landmarks_frame_id)
+        if fid == 0 or fid != lm_fid:
+            return False
+        raw = bytes(preview_rgb)
+        with self._lock:
+            if fid <= self._latest_synced_id:
+                return False
+            if self._latest_synced is not None:
+                if self._latest_synced[0] >= fid:
+                    return False
+                self._dropped_render += 1
+            self._latest_synced = (
+                fid,
+                int(monotonic_timestamp_ns),
+                int(cam_w),
+                int(cam_h),
+                raw,
+                int(preview_w),
+                int(preview_h),
+                str(metadata_json),
+            )
+            self._latest_synced_id = fid
+            return True
+
+    def consume_synced_pair(
+        self,
+        last_rendered_id: int,
+    ) -> Optional[Tuple[int, int, int, int, bytes, int, int, str]]:
+        with self._lock:
+            if self._latest_synced is None or self._latest_synced[0] <= int(last_rendered_id):
+                return None
+            pair = self._latest_synced
+            self._latest_synced = None
+            return pair
+
+    def stats(self) -> Tuple[int, int, int]:
+        with self._lock:
+            return (self._latest_capture_id, self._dropped_capture, self._dropped_render)
+
+
+def make_atomic_frame_slot():
+    if HAS_RUST_CORE and hasattr(_rs, "RustAtomicFrameSlot"):
+        return _rs.RustAtomicFrameSlot()
+    return PythonAtomicFrameSlot()
+
+
+def compute_camera_viewport_rect_fast(
+    cam_w: float,
+    cam_h: float,
+    view_w: float,
+    view_h: float,
+    dpi_scale: float = 1.0,
+) -> Tuple[float, float, float, float]:
+    if HAS_RUST_CORE and hasattr(_rs, "compute_camera_viewport_rect"):
+        rx, ry, rw, rh = _rs.compute_camera_viewport_rect(
+            float(cam_w), float(cam_h), float(view_w), float(view_h), float(dpi_scale)
+        )
+        return (float(rx), float(ry), float(rw), float(rh))
+    cw = float(cam_w) if math.isfinite(cam_w) and cam_w > 0.0 else 640.0
+    ch = float(cam_h) if math.isfinite(cam_h) and cam_h > 0.0 else 480.0
+    vw = float(view_w) if math.isfinite(view_w) and view_w > 0.0 else 1280.0
+    vh = float(view_h) if math.isfinite(view_h) and view_h > 0.0 else 720.0
+    dpi = float(dpi_scale) if math.isfinite(dpi_scale) and dpi_scale > 1e-3 else 1.0
+    scale = max(vw / max(1.0, cw), vh / max(1.0, ch))
+    drawn_w = cw * scale
+    drawn_h = ch * scale
+    offset_x = 0.5 * (vw - drawn_w)
+    offset_y = 0.5 * (vh - drawn_h)
+    return (offset_x / dpi, offset_y / dpi, drawn_w / dpi, drawn_h / dpi)
+
+
+def map_landmark_to_canvas_fast(
+    norm_x: float,
+    norm_y: float,
+    cam_w: float,
+    cam_h: float,
+    view_w: float,
+    view_h: float,
+    mirror: bool = True,
+    dpi_scale: float = 1.0,
+) -> Point2D:
+    if HAS_RUST_CORE and hasattr(_rs, "map_landmark_to_canvas"):
+        rx, ry = _rs.map_landmark_to_canvas(
+            float(norm_x),
+            float(norm_y),
+            float(cam_w),
+            float(cam_h),
+            float(view_w),
+            float(view_h),
+            bool(mirror),
+            float(dpi_scale),
+        )
+        return (float(rx), float(ry))
+    cw = max(1.0, float(cam_w)) if math.isfinite(cam_w) and cam_w > 0.0 else 640.0
+    ch = max(1.0, float(cam_h)) if math.isfinite(cam_h) and cam_h > 0.0 else 480.0
+    vw = max(1.0, float(view_w)) if math.isfinite(view_w) and view_w > 0.0 else 1280.0
+    vh = max(1.0, float(view_h)) if math.isfinite(view_h) and view_h > 0.0 else 720.0
+    dpi = float(dpi_scale) if math.isfinite(dpi_scale) and dpi_scale > 1e-3 else 1.0
+    nx = max(0.0, min(1.0, float(norm_x))) if math.isfinite(norm_x) else 0.5
+    ny = max(0.0, min(1.0, float(norm_y))) if math.isfinite(norm_y) else 0.5
+    mx = (1.0 - nx) if mirror else nx
+    scale = max(vw / cw, vh / ch)
+    drawn_w = cw * scale
+    drawn_h = ch * scale
+    offset_x = 0.5 * (vw - drawn_w)
+    offset_y = 0.5 * (vh - drawn_h)
+    phys_x = max(0.0, min(vw, offset_x + mx * drawn_w))
+    phys_y = max(0.0, min(vh, offset_y + ny * drawn_h))
+    return (phys_x / dpi, phys_y / dpi)
+
+
+def map_landmarks_batch_to_canvas_fast(
+    landmarks: Sequence[Sequence[float]],
+    cam_w: float,
+    cam_h: float,
+    view_w: float,
+    view_h: float,
+    mirror: bool = True,
+    dpi_scale: float = 1.0,
+) -> List[Tuple[float, float, float]]:
+    if not landmarks:
+        return []
+    if HAS_RUST_CORE and hasattr(_rs, "map_landmarks_batch_to_canvas"):
+        pts = [
+            [
+                float(p[0]),
+                float(p[1]),
+                float(p[2]) if len(p) > 2 else 0.0,
+            ]
+            for p in landmarks
+        ]
+        res = _rs.map_landmarks_batch_to_canvas(
+            pts,
+            float(cam_w),
+            float(cam_h),
+            float(view_w),
+            float(view_h),
+            bool(mirror),
+            float(dpi_scale),
+        )
+        return [(float(a), float(b), float(c)) for a, b, c in res]
+    out: List[Tuple[float, float, float]] = []
+    for p in landmarks:
+        cx, cy = map_landmark_to_canvas_fast(
+            float(p[0]),
+            float(p[1]),
+            cam_w,
+            cam_h,
+            view_w,
+            view_h,
+            mirror=mirror,
+            dpi_scale=dpi_scale,
+        )
+        nz = float(p[2]) if len(p) > 2 and math.isfinite(float(p[2])) else 0.0
+        out.append((cx, cy, nz))
+    return out
+
+
+def apply_dpi_deadzone_fast(
+    x: float,
+    y: float,
+    prev_x: float,
+    prev_y: float,
+    base_deadzone_px: float = 2.5,
+    dpi_scale: float = 1.0,
+    coords_are_physical: bool = False,
+) -> Tuple[float, float, bool]:
+    if HAS_RUST_CORE and hasattr(_rs, "apply_dpi_deadzone_rs"):
+        rx, ry, held = _rs.apply_dpi_deadzone_rs(
+            float(x),
+            float(y),
+            float(prev_x),
+            float(prev_y),
+            float(base_deadzone_px),
+            float(dpi_scale),
+            bool(coords_are_physical),
+        )
+        return (float(rx), float(ry), bool(held))
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return (
+            float(prev_x) if math.isfinite(prev_x) else 0.0,
+            float(prev_y) if math.isfinite(prev_y) else 0.0,
+            True,
+        )
+    if not (math.isfinite(prev_x) and math.isfinite(prev_y)):
+        return (float(x), float(y), False)
+    dpi = float(dpi_scale) if math.isfinite(dpi_scale) and dpi_scale > 1e-3 else 1.0
+    base = float(base_deadzone_px) if math.isfinite(base_deadzone_px) and base_deadzone_px >= 0.0 else 2.5
+    thresh = base * dpi if coords_are_physical else base
+    if math.hypot(float(x) - float(prev_x), float(y) - float(prev_y)) < thresh:
+        return (float(prev_x), float(prev_y), True)
+    return (float(x), float(y), False)
 
 
 def make_velocity_damped_tracker_2d(
@@ -139,14 +423,15 @@ def select_primary_teacher_hand_fast(
 
 
 def make_drawing_stroke_fsm(
-    pinch_enter: float = 0.42,
-    pinch_exit: float = 0.62,
-    pinch_enter_frames: int = 2,
-    grace_period_ms: float = 220.0,
-    tail_trim_ms: float = 100.0,
+    pinch_enter: float = 0.28,
+    pinch_exit: float = 0.40,
+    pinch_enter_frames: int = 3,
+    grace_period_ms: float = 150.0,
+    tail_trim_ms: float = 90.0,
     max_jump_px: float = 260.0,
     interp_step_px: float = 10.0,
     heavy_debounce_ms: float = 200.0,
+    hysteresis_ms: float = 0.0,
 ):
     if HAS_RUST_CORE and hasattr(_rs, "RustDrawingStrokeFsm"):
         return _rs.RustDrawingStrokeFsm(
@@ -158,6 +443,7 @@ def make_drawing_stroke_fsm(
             float(max_jump_px),
             float(interp_step_px),
             float(heavy_debounce_ms),
+            float(hysteresis_ms),
         )
     return None
 
@@ -205,6 +491,7 @@ def classify_hand_3d_fast(
     pinch_exit_ratio: float = 0.42,
     handedness: str = "right",
     palm_facing_min_z: float = 0.20,
+    apply_margin: bool = False,
 ) -> Optional[Dict[str, object]]:
     if not (HAS_RUST_CORE and hasattr(_rs, "classify_hand_3d_rs")):
         return None
@@ -219,6 +506,7 @@ def classify_hand_3d_fast(
             float(pinch_exit_ratio),
             str(handedness),
             float(palm_facing_min_z),
+            bool(apply_margin),
         )
     )
 
@@ -505,19 +793,24 @@ def make_kalman_predictor_2d(process_noise: float = 0.04, meas_noise: float = 0.
 def make_gesture_state_machine(
     *,
     min_hold_frames: int = 3,
-    min_hold_sec: float = 0.080,
-    grace_period_sec: float = 0.180,
-    min_cutoff: float = 2.4,
-    beta: float = 6.5,
+    min_hold_sec: float = 0.135,
+    grace_period_sec: float = 0.150,
+    min_cutoff: float = 1.2,
+    beta: float = 0.04,
     d_cutoff: float = 1.0,
     frame_w: int = 640,
     frame_h: int = 480,
-    deadzone_px: float = 2.0,
+    deadzone_px: float = 2.5,
     voting_window_size: int = 7,
     voting_min_votes: int = 3,
     pinch_enter_ratio: float = 0.28,
     pinch_exit_ratio: float = 0.42,
     palm_facing_min_z: float = 0.20,
+    draw_min_cutoff: float = 1.5,
+    draw_beta: float = 0.015,
+    enable_velocity_prediction: bool = False,
+    use_workspace_margin: bool = False,
+    dpi_scale: float = 1.0,
 ):
     if HAS_RUST_CORE and hasattr(_rs, "RustGestureStateMachine"):
         return _rs.RustGestureStateMachine(
@@ -535,6 +828,11 @@ def make_gesture_state_machine(
             float(pinch_enter_ratio),
             float(pinch_exit_ratio),
             float(palm_facing_min_z),
+            float(draw_min_cutoff),
+            float(draw_beta),
+            bool(enable_velocity_prediction),
+            bool(use_workspace_margin),
+            float(dpi_scale),
         )
     return None
 
@@ -1026,3 +1324,99 @@ def preprocess_image_resize_sharpen_fast(
     if is_numpy:
         return out_arr
     return out_arr.tobytes()
+
+
+# =============================================================================
+# PHASE 2 RUST CORE BRIDGES (Vision Prep, 3D Geometry, Voice Router, Security)
+# =============================================================================
+
+
+def preprocess_camera_frame_fast(
+    frame: np.ndarray,
+    *,
+    mirror_flip: bool = True,
+    enable_clahe: bool = True,
+    gamma: float = 0.0,
+) -> Optional[Tuple[np.ndarray, str, float]]:
+    if not (HAS_RUST_CORE and hasattr(_rs, "preprocess_camera_frame_rs")) or frame is None or frame.size == 0:
+        return None
+    contig = np.ascontiguousarray(frame, dtype=np.uint8)
+    h, w = contig.shape[:2]
+    ch = 1 if contig.ndim == 2 else int(contig.shape[2])
+    raw_out, mode, eff_gamma = _rs.preprocess_camera_frame_rs(
+        contig.tobytes(), int(w), int(h), int(ch), bool(mirror_flip), bool(enable_clahe), float(gamma)
+    )
+    arr = np.frombuffer(raw_out, dtype=np.uint8).reshape(contig.shape).copy()
+    return (arr, str(mode), float(eff_gamma))
+
+
+def compute_3d_hand_interaction_fast(
+    left_lm: Optional[Sequence[Sequence[float]]] = None,
+    right_lm: Optional[Sequence[Sequence[float]]] = None,
+    prev_state_json: str = "{}",
+    dt_sec: float = 0.016,
+) -> Optional[str]:
+    if not (HAS_RUST_CORE and hasattr(_rs, "compute_3d_hand_interaction_rs")):
+        return None
+    l_in = [[float(p[0]), float(p[1]), float(p[2])] for p in left_lm] if left_lm is not None else None
+    r_in = [[float(p[0]), float(p[1]), float(p[2])] for p in right_lm] if right_lm is not None else None
+    return str(_rs.compute_3d_hand_interaction_rs(l_in, r_in, str(prev_state_json), float(dt_sec)))
+
+
+def make_geometry_3d_scene():
+    if HAS_RUST_CORE and hasattr(_rs, "RustGeometry3DScene"):
+        return _rs.RustGeometry3DScene()
+    return None
+
+
+def route_vietnamese_voice_fast(
+    text: str,
+    wake_triggered: bool = False,
+    asr_confidence: float = 1.0,
+) -> Optional[str]:
+    if not (HAS_RUST_CORE and hasattr(_rs, "route_vietnamese_voice_rs")):
+        return None
+    return str(_rs.route_vietnamese_voice_rs(str(text), bool(wake_triggered), float(asr_confidence)))
+
+
+def dpapi_encrypt_string_fast(secret: str) -> Optional[str]:
+    if HAS_RUST_CORE and hasattr(_rs, "dpapi_encrypt_string_rs"):
+        return str(_rs.dpapi_encrypt_string_rs(str(secret)))
+    return None
+
+
+def dpapi_decrypt_string_fast(token: str) -> Optional[str]:
+    if HAS_RUST_CORE and hasattr(_rs, "dpapi_decrypt_string_rs"):
+        return str(_rs.dpapi_decrypt_string_rs(str(token)))
+    return None
+
+
+def hash_pin_argon2id_fast(pin: str) -> Optional[str]:
+    if HAS_RUST_CORE and hasattr(_rs, "hash_pin_argon2id_rs"):
+        return str(_rs.hash_pin_argon2id_rs(str(pin)))
+    return None
+
+
+def verify_pin_argon2id_fast(pin: str, phc_hash: str) -> Optional[bool]:
+    if HAS_RUST_CORE and hasattr(_rs, "verify_pin_argon2id_rs"):
+        return bool(_rs.verify_pin_argon2id_rs(str(pin), str(phc_hash)))
+    return None
+
+
+def verify_file_sha256_streaming_fast(
+    file_path: str,
+    expected_sha256: str,
+    delete_on_mismatch: bool = True,
+) -> Optional[Tuple[bool, str]]:
+    if HAS_RUST_CORE and hasattr(_rs, "verify_file_sha256_streaming_rs"):
+        ok, actual = _rs.verify_file_sha256_streaming_rs(
+            str(file_path), str(expected_sha256), bool(delete_on_mismatch)
+        )
+        return (bool(ok), str(actual))
+    return None
+
+
+def make_security_store(db_path: str):
+    if HAS_RUST_CORE and hasattr(_rs, "RustSecurityStore"):
+        return _rs.RustSecurityStore(str(db_path))
+    return None

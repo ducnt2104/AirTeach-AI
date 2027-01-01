@@ -81,13 +81,17 @@ class Gesture3DConfig:
     pinch_enter_ratio: float = 0.28
     pinch_exit_ratio: float = 0.42
     palm_facing_min_z: float = 0.20
-    one_euro_min_cutoff: float = 2.4
-    one_euro_beta: float = 6.5
+    one_euro_min_cutoff: float = 1.2
+    one_euro_beta: float = 0.04
+    drawing_min_cutoff: float = 1.5
+    drawing_beta: float = 0.015
     one_euro_d_cutoff: float = 1.0
+    deadzone_px: float = 2.5
     voting_window_size: int = 7
     voting_min_votes: int = 3
-    debounce_ms: float = 80.0
-    grace_period_ms: float = 180.0
+    debounce_ms: float = 135.0
+    grace_period_ms: float = 150.0
+    tail_trim_ms: float = 90.0
 
 
 @dataclass
@@ -263,8 +267,17 @@ def load_vision_config(config_path: Path | str | None = None) -> VisionConfig:
         cfg.gesture_3d.one_euro_beta = _clamp_float(
             g3.get("one_euro_beta"), 0.001, 20.0, cfg.gesture_3d.one_euro_beta
         )
+        cfg.gesture_3d.drawing_min_cutoff = _clamp_float(
+            g3.get("drawing_min_cutoff"), 0.30, 10.0, cfg.gesture_3d.drawing_min_cutoff
+        )
+        cfg.gesture_3d.drawing_beta = _clamp_float(
+            g3.get("drawing_beta"), 0.001, 20.0, cfg.gesture_3d.drawing_beta
+        )
         cfg.gesture_3d.one_euro_d_cutoff = _clamp_float(
             g3.get("one_euro_d_cutoff"), 0.20, 5.0, cfg.gesture_3d.one_euro_d_cutoff
+        )
+        cfg.gesture_3d.deadzone_px = _clamp_float(
+            g3.get("deadzone_px"), 0.0, 12.0, cfg.gesture_3d.deadzone_px
         )
         cfg.gesture_3d.voting_window_size = _clamp_int(
             g3.get("voting_window_size"), 3, 11, cfg.gesture_3d.voting_window_size
@@ -277,6 +290,9 @@ def load_vision_config(config_path: Path | str | None = None) -> VisionConfig:
         )
         cfg.gesture_3d.grace_period_ms = _clamp_float(
             g3.get("grace_period_ms"), 80.0, 400.0, cfg.gesture_3d.grace_period_ms
+        )
+        cfg.gesture_3d.tail_trim_ms = _clamp_float(
+            g3.get("tail_trim_ms"), 60.0, 140.0, cfg.gesture_3d.tail_trim_ms
         )
 
     hud = raw.get("hud") or {}

@@ -1,5 +1,5 @@
 """
-AirTeach AI (DNT - Victer) — Hybrid Shape Recognition & Auto-Beautification Engine
+AirTeach AI — Hybrid Shape Recognition & Auto-Beautification Engine
 ==================================================================================
 Pipeline 3 tầng chuẩn xác tối đa (Zero Bounding-Box Shortcuts):
 1. Tiền xử lý & Chuẩn hóa Nét Vẽ:

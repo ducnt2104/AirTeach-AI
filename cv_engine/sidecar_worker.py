@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 High-Throughput IPC Sidecar Worker (`cv_engine/sidecar_worker.py`)
-for AirTeach AI — DNT - Victer.
+for AirTeach AI.
 
 Runs OpenCV + MediaPipe Full + 5-Point Aligned 512-D ArcFace/SFace in a dedicated
 non-blocking sidecar process communicating with the Rust/Desktop shell at 60 FPS UI rate.

@@ -45,13 +45,17 @@
     "pinch_enter_ratio": 0.28,
     "pinch_exit_ratio": 0.42,
     "palm_facing_min_z": 0.20,
-    "one_euro_min_cutoff": 2.4,
-    "one_euro_beta": 6.5,
+    "one_euro_min_cutoff": 1.2,
+    "one_euro_beta": 0.04,
+    "drawing_min_cutoff": 1.5,
+    "drawing_beta": 0.015,
     "one_euro_d_cutoff": 1.0,
+    "deadzone_px": 2.5,
     "voting_window_size": 7,
     "voting_min_votes": 3,
-    "debounce_ms": 80.0,
-    "grace_period_ms": 180.0
+    "debounce_ms": 135.0,
+    "grace_period_ms": 150.0,
+    "tail_trim_ms": 90.0
   },
   "hud": {
     "debug_hud_default_enabled": false

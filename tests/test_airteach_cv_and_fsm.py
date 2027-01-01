@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Comprehensive Verification Suite for AirTeach AI (DNT - Victer):
+Comprehensive Verification Suite for AirTeach AI:
 1. Hybrid Shape Recognition & Auto-Beautification (10 shape classes + Freehand non-snap).
 2. 4-Tier Zero-Stray-Stroke Drawing FSM (Schmitt trigger, 105ms tail trim, cancel + 300ms lock, 400ms Undo).
 3. Adaptive LAB Lighting Preprocessing + Laplacian Blur Quality Gate.
@@ -320,7 +320,7 @@ def test_4tier_fsm_cancel_open_palm_fist_esc_cooldown_and_undo() -> None:
 def test_adaptive_lighting_and_laplacian_blur_gate() -> None:
     dark = np.full((480, 640, 3), 24, dtype=np.uint8)
     cv2.rectangle(dark, (180, 120), (420, 360), (48, 42, 44), -1)
-    cv2.putText(dark, "DNT-VICTER", (200, 250), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (70, 70, 70), 2)
+    cv2.putText(dark, "AIRTEACH-AI", (200, 250), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (70, 70, 70), 2)
     out_dark, diag_dark = preprocess_adaptive_frame(dark, is_rgb=False, quality_gate_min=22.0)
     assert out_dark.shape == (480, 640, 3)
     assert diag_dark.lighting_mode == "LOW_LIGHT"
@@ -403,7 +403,8 @@ def test_main_security_brand_svg_and_clean_whiteboard() -> None:
     svg_path = ROOT_DIR / "assets" / "branding" / "airteach_logo.svg"
     assert svg_path.exists()
     svg_text = svg_path.read_text(encoding="utf-8")
-    assert "DNT - Victer" in svg_text
+    assert "AirTeach AI" in svg_text
+    assert "DNT - Victer" not in svg_text
     ET.fromstring(svg_text)
 
     h = main.hash_pin_pbkdf2("246810")
@@ -1126,7 +1127,7 @@ def test_tier4_3d_rotation_scale_palm_normal_kalman_and_config() -> None:
     pn_side = compute_palm_normal_3d(sideways, min_facing_z=0.20)
     assert float(pn_side["facing_score"]) < float(pn_front["facing_score"])
 
-    # Kalman Grace Period velocity prediction keeps moving smoothly across dropout
+    # Phase 1 Zero-Overshoot Grace Period holds last real position stationary (zero drift by default)
     fsm = GestureFsmEngine(min_hold_frames=5, min_hold_sec=0.140, grace_period_sec=0.160, voting_window_size=7, voting_min_votes=5)
     t0 = 1.0
     for k in range(6):
@@ -1136,8 +1137,25 @@ def test_tier4_3d_rotation_scale_palm_normal_kalman_and_config() -> None:
     last_x = snap.cursor_norm[0]
     grace_snap = fsm.update(None, t_sec=t0 + 6 * 0.032 + 0.060)
     assert grace_snap.in_grace_period is True
-    assert grace_snap.kalman_predicted is True
-    assert grace_snap.cursor_norm is not None and grace_snap.cursor_norm[0] > last_x
+    assert grace_snap.kalman_predicted is False
+    assert grace_snap.cursor_norm is not None and grace_snap.cursor_norm[0] == pytest.approx(last_x, abs=1e-6)
+
+    # Opt-in velocity prediction mode remains available when explicitly enabled
+    fsm_vel = GestureFsmEngine(
+        min_hold_frames=5,
+        min_hold_sec=0.140,
+        grace_period_sec=0.160,
+        voting_window_size=7,
+        voting_min_votes=5,
+        enable_velocity_prediction=True,
+    )
+    for k in range(6):
+        shifted = [[p[0] + k * 0.02, p[1], p[2]] for p in base_idx]
+        snap_v = fsm_vel.update(shifted, t_sec=t0 + k * 0.032)
+    grace_v = fsm_vel.update(None, t_sec=t0 + 6 * 0.032 + 0.060)
+    assert grace_v.in_grace_period is True
+    assert grace_v.kalman_predicted is True
+    assert grace_v.cursor_norm is not None and grace_v.cursor_norm[0] > snap_v.cursor_norm[0]
 
     # Kalman standalone predictor sanity
     kp = KalmanVelocityPredictor2D()

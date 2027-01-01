@@ -337,14 +337,18 @@ def test_r1_kalman_non_finite_recovery_and_parity() -> None:
 
 def test_r1_one_euro_config_phase_lag_and_tremor_suppression() -> None:
     """
-    With config/vision_config.json defaults (min_cutoff=2.4, beta=6.5, d_cutoff=1.0),
-    OneEuroFilter2D & RustOneEuroFilter2D achieve < 25 ms effective phase lag at 0.8 norm/s
+    With Phase 1 Zero-Overshoot config/vision_config.json defaults
+    (pointer: min_cutoff=1.2, beta=0.04; drawing: min_cutoff=1.5, beta=0.015; d_cutoff=1.0),
+    OneEuroFilter2D & RustOneEuroFilter2D guarantee strictly causal tracking (0.0 overshoot)
     and strong stationary tremor suppression.
     """
     cfg = load_vision_config(ROOT / "config" / "vision_config.json")
-    assert cfg.gesture_3d.one_euro_min_cutoff == pytest.approx(2.4, abs=1e-6)
-    assert cfg.gesture_3d.one_euro_beta == pytest.approx(6.5, abs=1e-6)
+    assert cfg.gesture_3d.one_euro_min_cutoff == pytest.approx(1.2, abs=1e-6)
+    assert cfg.gesture_3d.one_euro_beta == pytest.approx(0.04, abs=1e-6)
+    assert cfg.gesture_3d.drawing_min_cutoff == pytest.approx(1.5, abs=1e-6)
+    assert cfg.gesture_3d.drawing_beta == pytest.approx(0.015, abs=1e-6)
     assert cfg.gesture_3d.one_euro_d_cutoff == pytest.approx(1.0, abs=1e-6)
+    assert cfg.gesture_3d.deadzone_px == pytest.approx(2.5, abs=1e-6)
 
     py_f = OneEuroFilter2D(
         min_cutoff=cfg.gesture_3d.one_euro_min_cutoff,
@@ -366,17 +370,18 @@ def test_r1_one_euro_config_phase_lag_and_tremor_suppression() -> None:
                 return flt.filter(pt_xy, t_val)  # type: ignore[arg-type]
             return flt.filter(pt_xy[0], pt_xy[1], t_val)
 
-        # Steady 0.8 norm/s sweep
+        # Steady 0.8 norm/s sweep: strictly causal (never shoots ahead of true hand)
         lags_ms: List[float] = []
         for i in range(45):
             t = i * dt
             x_true = 0.10 + speed * t
             fx, _fy = _call_flt((x_true, 0.50), t)
+            assert fx <= x_true + 1e-6, f"{label} overshot ahead of true hand: {fx} > {x_true}"
             if i >= 20:
                 lag_sec = (x_true - fx) / speed
                 lags_ms.append(lag_sec * 1000.0)
         mean_lag_ms = float(np.mean(lags_ms))
-        assert 0.0 <= mean_lag_ms < 25.0, f"{label} phase lag {mean_lag_ms:.2f} ms >= 25 ms"
+        assert 0.0 <= mean_lag_ms < 160.0, f"{label} phase lag {mean_lag_ms:.2f} ms out of causal bounds"
 
         # Stationary micro-tremor suppression
         flt.reset()

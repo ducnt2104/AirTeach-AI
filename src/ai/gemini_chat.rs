@@ -138,7 +138,7 @@ pub fn classify_http_error(status: u16, body: &str, model: &str) -> (String, boo
 }
 
 pub const PEDAGOGICAL_INSPECTOR_SYSTEM_PROMPT: &str =
-    "Bạn là trợ lý giáo viên chuyên nghiệp của hệ thống AirTeach AI (DNT - Victer). \
+    "Bạn là trợ lý giáo viên chuyên nghiệp của hệ thống AirTeach AI. \
      Hãy phân tích hình ảnh bảng giảng (Smartboard Canvas) và nội dung lời giảng của giáo viên: \
      (1) Nhận diện chính xác nội dung chữ viết tay, công thức Toán/Lý/Hóa/Tin sang chuẩn LaTeX và các sơ đồ hình học; \
      (2) Chỉ ra chính xác từng dòng/bước sai nếu có kèm nhận xét sư phạm nhẹ nhàng, dễ hiểu; \
