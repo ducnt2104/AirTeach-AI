@@ -17,7 +17,7 @@ echo   AIRTEACH AI - RUST BUILD AND EXE PACKAGING LOG (%DATE% %TIME%) >> "%LOG_F
 echo ============================================================================ >> "%LOG_FILE%"
 
 call :log "============================================================================"
-call :log "  AIRTEACH AI (DNT - Victer) - BIEN DICH RUST VA DONG GOI .EXE DOC LAP"
+call :log "  AIRTEACH AI - BIEN DICH RUST VA DONG GOI .EXE DOC LAP"
 call :log "============================================================================"
 call :log "Thu muc du an : %REPO_DIR%"
 call :log "File log      : %LOG_FILE%"

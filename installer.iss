@@ -1,9 +1,9 @@
-; Inno Setup Script for AirTeach AI (DNT - Victer)
+; Inno Setup Script for AirTeach AI
 ; Produces dist\AirTeachAI_Setup.exe with custom logo, Desktop & Start Menu shortcuts.
 
 #define MyAppName "AirTeach AI"
 #define MyAppVersion "2.0.0"
-#define MyAppPublisher "DNT - Victer"
+#define MyAppPublisher "AirTeach AI"
 #define MyAppExeName "AirTeachAI.exe"
 
 [Setup]

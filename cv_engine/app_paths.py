@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Unified Resource & User Data Path Resolution (`cv_engine/app_paths.py`)
-for AirTeach AI (DNT - Victer):
+for AirTeach AI:
 - `resource_path(rel)`: works seamlessly both in Dev mode and in PyInstaller `--onedir`/`--onefile`
   (`sys._MEIPASS` or executable directory).
 - `get_user_data_dir()`: stores writable user config, API keys, SQLite/JSON DBs, face embeddings,
@@ -22,7 +22,7 @@ from typing import Union
 
 
 APP_NAME = "AirTeachAI"
-APP_USER_MODEL_ID = "DNT.AirTeachAI.Studio.2.0"
+APP_USER_MODEL_ID = "AirTeachAI.Studio.2.0"
 
 
 def get_bundle_root() -> Path:

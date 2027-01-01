@@ -1,6 +1,5 @@
 """
 AirTeach AI — Maximum Recognition Computer Vision Sidecar Engine (`cv_engine/`)
-Organization: DNT - Victer
 
 Modules:
 - `preprocessing`: Adaptive LAB Luminance Diagnostics (`mean_luma`, `p5`, `p95`),

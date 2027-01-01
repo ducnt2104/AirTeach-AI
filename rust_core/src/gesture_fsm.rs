@@ -1,6 +1,6 @@
 use crate::filters::{
-    map_workspace_with_sensitivity_core, RustKalmanVelocityPredictor2D, RustOneEuroFilter1D,
-    RustOneEuroFilter2D, RustOneEuroFilter3D,
+    map_workspace_with_sensitivity_core, RustDualProfileOneEuro2D, RustKalmanVelocityPredictor2D,
+    RustOneEuroFilter1D, RustOneEuroFilter3D,
 };
 use crate::stroke_engine::interpolate_bridge_points_core;
 use pyo3::prelude::*;
@@ -264,7 +264,8 @@ pub fn select_primary_teacher_hand_rs(
     pinch_enter_ratio = 0.28,
     pinch_exit_ratio = 0.42,
     handedness = "right",
-    palm_facing_min_z = 0.20
+    palm_facing_min_z = 0.20,
+    apply_margin = false
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn classify_hand_3d_rs<'py>(
@@ -276,12 +277,14 @@ pub fn classify_hand_3d_rs<'py>(
     pinch_exit_ratio: f64,
     handedness: &str,
     palm_facing_min_z: f64,
+    apply_margin: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
     if lm.len() < 21 || lm.iter().any(|p| p.len() < 2) {
         out.set_item("gesture", "IDLE")?;
         out.set_item("pose_tag", "IDLE")?;
         out.set_item("cursor_norm", (0.5_f64, 0.5_f64))?;
+        out.set_item("raw_cursor_norm", (0.5_f64, 0.5_f64))?;
         out.set_item("pinch_ratio", 1.0_f64)?;
         out.set_item("palm_scale", 0.1_f64)?;
         out.set_item("fingers", vec![false; 5])?;
@@ -397,39 +400,43 @@ pub fn classify_hand_3d_rs<'py>(
     out.set_item("palm_facing_ok", facing_ok)?;
     out.set_item("palm_orientation", orientation)?;
 
-    let (gesture, pose_tag, cursor) = if idx_up && mid_up && ring_up && pinky_up && pinch_ratio > 0.38
+    let (gesture, pose_tag, raw_pt) = if idx_up && mid_up && ring_up && pinky_up && pinch_ratio > 0.38
     {
-        ("ERASE", "OPEN_PALM", map_workspace_default(mid_mcp.0, mid_mcp.1))
+        ("ERASE", "OPEN_PALM", (mid_mcp.0, mid_mcp.1))
     } else if !idx_up && !mid_up && !ring_up && !pinky_up && index_reach < 1.15 {
-        ("FIST", "FIST", map_workspace_default(mid_mcp.0, mid_mcp.1))
+        ("FIST", "FIST", (mid_mcp.0, mid_mcp.1))
     } else if pinch_ratio < pinch_thresh {
         let px = 0.5 * (thumb_tip.0 + index_tip.0);
         let py = 0.5 * (thumb_tip.1 + index_tip.1);
-        ("CLICK", "PINCH", map_workspace_default(px, py))
+        ("CLICK", "PINCH", (px, py))
     } else if idx_up && mid_up && ring_up && !pinky_up && pinch_ratio > 0.40 {
         let cx = 0.5 * (index_tip.0 + mid_tip.0);
         let cy = 0.5 * (index_tip.1 + mid_tip.1);
-        ("UNDO", "THREE_FINGERS", map_workspace_default(cx, cy))
+        ("UNDO", "THREE_FINGERS", (cx, cy))
     } else if idx_up && mid_up && !ring_up {
         let cx = 0.5 * (index_tip.0 + mid_tip.0);
         let cy = 0.5 * (index_tip.1 + mid_tip.1);
-        ("HOVER", "TWO_FINGERS", map_workspace_default(cx, cy))
+        ("HOVER", "TWO_FINGERS", (cx, cy))
     } else if idx_up && !mid_up && !ring_up {
-        ("DRAW", "INDEX", map_workspace_default(index_tip.0, index_tip.1))
+        ("DRAW", "INDEX", (index_tip.0, index_tip.1))
     } else if pinky_up && !idx_up && !mid_up && !ring_up && pinch_ratio > 0.40 {
-        (
-            "HOVER",
-            "QUESTION_HOLD",
-            map_workspace_default(pinky_tip.0, pinky_tip.1),
-        )
+        ("HOVER", "QUESTION_HOLD", (pinky_tip.0, pinky_tip.1))
     } else if !idx_up && !mid_up && !ring_up && !pinky_up {
-        ("FIST", "FIST", map_workspace_default(mid_mcp.0, mid_mcp.1))
+        ("FIST", "FIST", (mid_mcp.0, mid_mcp.1))
     } else {
-        ("HOVER", "HOVER", map_workspace_default(index_tip.0, index_tip.1))
+        ("HOVER", "HOVER", (index_tip.0, index_tip.1))
+    };
+
+    let raw_clamped = (raw_pt.0.clamp(0.0, 1.0), raw_pt.1.clamp(0.0, 1.0));
+    let cursor = if apply_margin {
+        map_workspace_default(raw_clamped.0, raw_clamped.1)
+    } else {
+        raw_clamped
     };
 
     out.set_item("gesture", gesture)?;
     out.set_item("pose_tag", pose_tag)?;
+    out.set_item("raw_cursor_norm", raw_clamped)?;
     out.set_item("cursor_norm", cursor)?;
     Ok(out)
 }
@@ -636,6 +643,7 @@ pub struct RustGestureStateMachine {
     frame_w: usize,
     frame_h: usize,
     deadzone_px: f64,
+    dpi_scale: f64,
     voting_window_size: usize,
     voting_min_votes: usize,
     pinch_enter_ratio: f64,
@@ -644,7 +652,9 @@ pub struct RustGestureStateMachine {
     sensitivity: f64,
     margin_min: f64,
     margin_max: f64,
-    cursor_filter: RustOneEuroFilter2D,
+    use_workspace_margin: bool,
+    enable_velocity_prediction: bool,
+    cursor_filter: RustDualProfileOneEuro2D,
     thumb_tip_filter: RustOneEuroFilter3D,
     index_tip_filter: RustOneEuroFilter3D,
     pinch_filter: RustOneEuroFilter1D,
@@ -667,19 +677,24 @@ impl RustGestureStateMachine {
     #[new]
     #[pyo3(signature = (
         min_hold_frames = 3,
-        min_hold_sec = 0.080,
-        grace_period_sec = 0.220,
-        min_cutoff = 2.4,
-        beta = 6.5,
+        min_hold_sec = 0.135,
+        grace_period_sec = 0.150,
+        min_cutoff = 1.2,
+        beta = 0.04,
         d_cutoff = 1.0,
         frame_w = 640,
         frame_h = 480,
-        deadzone_px = 2.0,
+        deadzone_px = 2.5,
         voting_window_size = 7,
         voting_min_votes = 3,
         pinch_enter_ratio = 0.28,
         pinch_exit_ratio = 0.42,
-        palm_facing_min_z = 0.20
+        palm_facing_min_z = 0.20,
+        draw_min_cutoff = 1.5,
+        draw_beta = 0.015,
+        enable_velocity_prediction = false,
+        use_workspace_margin = false,
+        dpi_scale = 1.0
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -697,6 +712,11 @@ impl RustGestureStateMachine {
         pinch_enter_ratio: f64,
         pinch_exit_ratio: f64,
         palm_facing_min_z: f64,
+        draw_min_cutoff: f64,
+        draw_beta: f64,
+        enable_velocity_prediction: bool,
+        use_workspace_margin: bool,
+        dpi_scale: f64,
     ) -> Self {
         let win = voting_window_size.max(3);
         Self {
@@ -706,15 +726,28 @@ impl RustGestureStateMachine {
             frame_w: frame_w.max(1),
             frame_h: frame_h.max(1),
             deadzone_px: deadzone_px.max(0.0),
+            dpi_scale: if dpi_scale.is_finite() && dpi_scale > 1e-3 {
+                dpi_scale
+            } else {
+                1.0
+            },
             voting_window_size: win,
             voting_min_votes: voting_min_votes.clamp(2, win),
             pinch_enter_ratio,
             pinch_exit_ratio,
             palm_facing_min_z,
             sensitivity: 1.0,
-            margin_min: 0.12,
-            margin_max: 0.88,
-            cursor_filter: RustOneEuroFilter2D::new_inner(min_cutoff, beta, d_cutoff),
+            margin_min: 0.0,
+            margin_max: 1.0,
+            use_workspace_margin,
+            enable_velocity_prediction,
+            cursor_filter: RustDualProfileOneEuro2D::new_inner(
+                min_cutoff,
+                beta,
+                draw_min_cutoff,
+                draw_beta,
+                d_cutoff,
+            ),
             thumb_tip_filter: RustOneEuroFilter3D::new_inner(min_cutoff, beta, d_cutoff),
             index_tip_filter: RustOneEuroFilter3D::new_inner(min_cutoff, beta, d_cutoff),
             pinch_filter: RustOneEuroFilter1D::new_inner(min_cutoff, beta, d_cutoff),
@@ -738,8 +771,29 @@ impl RustGestureStateMachine {
         self.frame_h = h.max(1);
     }
 
+    fn set_dpi_scale(&mut self, dpi_scale: f64) {
+        if dpi_scale.is_finite() && dpi_scale > 1e-3 {
+            self.dpi_scale = dpi_scale;
+        }
+    }
+
+    fn set_velocity_prediction(&mut self, enabled: bool) {
+        self.enable_velocity_prediction = enabled;
+    }
+
+    fn set_use_workspace_margin(&mut self, enabled: bool) {
+        self.use_workspace_margin = enabled;
+    }
+
+    fn set_drawing_profile(&mut self, min_cutoff: f64, beta: f64, d_cutoff: f64) {
+        self.cursor_filter
+            .set_drawing_params_inner(min_cutoff, beta, d_cutoff);
+    }
+
     fn set_one_euro_min_cutoff(&mut self, min_cutoff: f64) {
         if min_cutoff.is_finite() && min_cutoff > 0.0 {
+            self.cursor_filter.pointer_min_cutoff = min_cutoff;
+            self.cursor_filter.draw_min_cutoff = min_cutoff;
             self.cursor_filter.fx.min_cutoff = min_cutoff;
             self.cursor_filter.fy.min_cutoff = min_cutoff;
         }
@@ -824,29 +878,36 @@ impl RustGestureStateMachine {
                     self.pinch_exit_ratio,
                     handedness,
                     self.palm_facing_min_z,
+                    false,
                 )?;
 
                 let mut raw_gesture: String = cls.get_item("gesture")?.unwrap().extract()?;
                 let mut pose_tag: String = cls.get_item("pose_tag")?.unwrap().extract()?;
-                let base_cursor: (f64, f64) = cls.get_item("cursor_norm")?.unwrap().extract()?;
-                let raw_cursor = if (self.sensitivity - 1.0).abs() > 1e-4
-                    || (self.margin_min - 0.12).abs() > 1e-4
-                    || (self.margin_max - 0.88).abs() > 1e-4
+                let orig_cursor: (f64, f64) = cls.get_item("raw_cursor_norm")?.unwrap().extract()?;
+                let raw_cursor = if self.use_workspace_margin
+                    || (self.sensitivity - 1.0).abs() > 1e-4
                 {
-                    // Reverse default 0.12..0.88 mapping and apply calibrated Safe Active Margin + Sensitivity
-                    let orig_x = 0.12 + base_cursor.0 * 0.76;
-                    let orig_y = 0.12 + base_cursor.1 * 0.76;
+                    let eff_min = if self.use_workspace_margin {
+                        self.margin_min
+                    } else {
+                        0.0
+                    };
+                    let eff_max = if self.use_workspace_margin {
+                        self.margin_max
+                    } else {
+                        1.0
+                    };
                     map_workspace_with_sensitivity_core(
-                        orig_x,
-                        orig_y,
-                        self.margin_min,
-                        self.margin_max,
+                        orig_cursor.0,
+                        orig_cursor.1,
+                        eff_min,
+                        eff_max,
                         self.sensitivity,
                         0.5,
                         0.5,
                     )
                 } else {
-                    base_cursor
+                    orig_cursor
                 };
 
                 let fingers: Vec<bool> = cls.get_item("fingers")?.unwrap().extract()?;
@@ -893,18 +954,30 @@ impl RustGestureStateMachine {
                     }
                 }
 
-                let filt_2d = self.cursor_filter.filter_inner(raw_cursor.0, raw_cursor.1, t_sec);
-                let kal_2d = self.kalman.update_inner(filt_2d.0, filt_2d.1, t_sec);
+                let is_drawing_profile =
+                    matches!(self.active_gesture.as_str(), "DRAW" | "CLICK");
+                let filt_2d = self.cursor_filter.filter_inner(
+                    raw_cursor.0,
+                    raw_cursor.1,
+                    t_sec,
+                    is_drawing_profile,
+                );
+                let tracked_2d = if self.enable_velocity_prediction {
+                    self.kalman.update_inner(filt_2d.0, filt_2d.1, t_sec)
+                } else {
+                    filt_2d
+                };
 
-                // Micro-jitter deadzone suppression
-                let px_thresh = self.deadzone_px / (self.frame_w.max(self.frame_h) as f64);
-                let palm_thresh = (palm_scale * 0.022).clamp(0.002, 0.009);
-                let thresh = px_thresh.max(palm_thresh);
+                // Micro-jitter deadzone suppression normalized to 2.5px at current DPI
+                let max_dim = (self.frame_w.max(self.frame_h) as f64).max(1.0);
+                let px_thresh = self.deadzone_px / (max_dim * self.dpi_scale.max(0.5));
                 let smoothed_cursor = match self.deadzone_cursor {
-                    Some(prev) if (kal_2d.0 - prev.0).hypot(kal_2d.1 - prev.1) < thresh => prev,
+                    Some(prev) if (tracked_2d.0 - prev.0).hypot(tracked_2d.1 - prev.1) < px_thresh => {
+                        prev
+                    }
                     _ => {
-                        self.deadzone_cursor = Some(kal_2d);
-                        kal_2d
+                        self.deadzone_cursor = Some(tracked_2d);
+                        tracked_2d
                     }
                 };
                 self.last_cursor = Some(smoothed_cursor);
@@ -973,12 +1046,17 @@ impl RustGestureStateMachine {
             }
         }
 
-        // Occlusion Grace Period (180-250ms): keep active gesture alive without overshoot jump
+        // Occlusion Grace Period (150ms default): hold last real filtered position stationary
+        // (zero velocity extrapolation / zero forward drift when velocity prediction is disabled).
         if let Some(last_seen) = self.last_seen_sec {
             if self.active_gesture != "IDLE" && (t_sec - last_seen) <= self.grace_period_sec {
                 self.fsm_state = "GRACE_PERIOD".to_string();
-                let predicted = self.kalman.predict_dropout_inner(t_sec, 0.72);
-                let pred_cursor = predicted.or(self.last_cursor);
+                let (pred_cursor, used_kalman) = if self.enable_velocity_prediction {
+                    let predicted = self.kalman.predict_dropout_inner(t_sec, 0.72);
+                    (predicted.or(self.last_cursor), predicted.is_some())
+                } else {
+                    (self.last_cursor, false)
+                };
                 self.last_cursor = pred_cursor;
                 let counts_py = PyDict::new(py);
                 let mut counts: HashMap<String, usize> = HashMap::new();
@@ -994,7 +1072,7 @@ impl RustGestureStateMachine {
                 out.set_item("cursor_norm", pred_cursor)?;
                 out.set_item("hold_frames", self.candidate_count)?;
                 out.set_item("in_grace_period", true)?;
-                out.set_item("kalman_predicted", predicted.is_some())?;
+                out.set_item("kalman_predicted", used_kalman)?;
                 out.set_item("voting_counts", counts_py)?;
                 return Ok(out);
             }
@@ -1031,6 +1109,7 @@ pub struct RustDrawingStrokeFsm {
     pub pinch_enter: f64,
     pub pinch_exit: f64,
     pub pinch_enter_frames: usize,
+    pub hysteresis_ms: f64,
     pub grace_period_ms: f64,
     pub tail_trim_ms: f64,
     pub max_jump_px: f64,
@@ -1038,6 +1117,7 @@ pub struct RustDrawingStrokeFsm {
     pub heavy_debounce_ms: f64,
     drawing: bool,
     pinch_streak: usize,
+    pinch_since_ms: Option<f64>,
     last_drawing_ms: f64,
     in_grace: bool,
     buffer: Vec<(f64, f64, f64, bool)>,
@@ -1046,6 +1126,7 @@ pub struct RustDrawingStrokeFsm {
 }
 
 impl RustDrawingStrokeFsm {
+    #[allow(clippy::too_many_arguments)]
     pub fn new_inner(
         pinch_enter: f64,
         pinch_exit: f64,
@@ -1056,10 +1137,40 @@ impl RustDrawingStrokeFsm {
         interp_step_px: f64,
         heavy_debounce_ms: f64,
     ) -> Self {
+        Self::new_inner_with_hysteresis(
+            pinch_enter,
+            pinch_exit,
+            pinch_enter_frames,
+            0.0,
+            grace_period_ms,
+            tail_trim_ms,
+            max_jump_px,
+            interp_step_px,
+            heavy_debounce_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_inner_with_hysteresis(
+        pinch_enter: f64,
+        pinch_exit: f64,
+        pinch_enter_frames: usize,
+        hysteresis_ms: f64,
+        grace_period_ms: f64,
+        tail_trim_ms: f64,
+        max_jump_px: f64,
+        interp_step_px: f64,
+        heavy_debounce_ms: f64,
+    ) -> Self {
         Self {
             pinch_enter: pinch_enter.clamp(0.15, 0.55),
             pinch_exit: pinch_exit.clamp(pinch_enter + 0.08, 0.85),
             pinch_enter_frames: pinch_enter_frames.max(1),
+            hysteresis_ms: if hysteresis_ms.is_finite() {
+                hysteresis_ms.clamp(0.0, 250.0)
+            } else {
+                0.0
+            },
             grace_period_ms: grace_period_ms.clamp(120.0, 320.0),
             tail_trim_ms: tail_trim_ms.clamp(60.0, 140.0),
             max_jump_px: max_jump_px.max(60.0),
@@ -1067,6 +1178,7 @@ impl RustDrawingStrokeFsm {
             heavy_debounce_ms: heavy_debounce_ms.clamp(150.0, 350.0),
             drawing: false,
             pinch_streak: 0,
+            pinch_since_ms: None,
             last_drawing_ms: -1e9,
             in_grace: false,
             buffer: Vec::with_capacity(256),
@@ -1078,6 +1190,7 @@ impl RustDrawingStrokeFsm {
     pub fn reset_inner(&mut self) {
         self.drawing = false;
         self.pinch_streak = 0;
+        self.pinch_since_ms = None;
         self.last_drawing_ms = -1e9;
         self.in_grace = false;
         self.buffer.clear();
@@ -1266,13 +1379,18 @@ impl RustDrawingStrokeFsm {
             self.heavy_pose_since_ms = None;
         }
 
-        // Pinch hysteresis entry check (`pinch_ratio < pinch_enter` held >= pinch_enter_frames)
+        // Pinch hysteresis entry check (`pinch_ratio < pinch_enter` held >= pinch_enter_frames and >= hysteresis_ms)
         let pinch_intent = pinch_ratio.map(|pr| pr < self.pinch_enter).unwrap_or(false)
             && !matches!(pose_up.as_str(), "OPEN_PALM" | "FIST" | "THREE_FINGERS");
         if hand_present && cursor_xy.is_some() && pinch_intent {
+            if self.pinch_streak == 0 {
+                self.pinch_since_ms = Some(t_ms);
+            }
             self.pinch_streak += 1;
-            if self.pinch_streak >= self.pinch_enter_frames {
+            let held_ms = t_ms - self.pinch_since_ms.unwrap_or(t_ms);
+            if self.pinch_streak >= self.pinch_enter_frames && held_ms >= self.hysteresis_ms {
                 self.pinch_streak = 0;
+                self.pinch_since_ms = None;
                 self.drawing = true;
                 self.in_grace = false;
                 self.last_drawing_ms = t_ms;
@@ -1289,8 +1407,18 @@ impl RustDrawingStrokeFsm {
                     gap_bridged: false,
                 };
             }
+            return StrokeFsmStepOutput {
+                hud_mode: "HOVER".to_string(),
+                action: "NONE".to_string(),
+                cursor_xy,
+                committed_points: Vec::new(),
+                active_points: Vec::new(),
+                in_grace_period: false,
+                gap_bridged: false,
+            };
         } else {
             self.pinch_streak = 0;
+            self.pinch_since_ms = None;
         }
 
         StrokeFsmStepOutput {
@@ -1309,14 +1437,15 @@ impl RustDrawingStrokeFsm {
 impl RustDrawingStrokeFsm {
     #[new]
     #[pyo3(signature = (
-        pinch_enter = 0.42,
-        pinch_exit = 0.62,
-        pinch_enter_frames = 2,
-        grace_period_ms = 220.0,
-        tail_trim_ms = 100.0,
+        pinch_enter = 0.28,
+        pinch_exit = 0.40,
+        pinch_enter_frames = 3,
+        grace_period_ms = 150.0,
+        tail_trim_ms = 90.0,
         max_jump_px = 260.0,
         interp_step_px = 10.0,
-        heavy_debounce_ms = 200.0
+        heavy_debounce_ms = 200.0,
+        hysteresis_ms = 0.0
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1328,11 +1457,13 @@ impl RustDrawingStrokeFsm {
         max_jump_px: f64,
         interp_step_px: f64,
         heavy_debounce_ms: f64,
+        hysteresis_ms: f64,
     ) -> Self {
-        Self::new_inner(
+        Self::new_inner_with_hysteresis(
             pinch_enter,
             pinch_exit,
             pinch_enter_frames,
+            hysteresis_ms,
             grace_period_ms,
             tail_trim_ms,
             max_jump_px,

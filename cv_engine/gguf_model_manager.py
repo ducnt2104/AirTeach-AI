@@ -64,7 +64,7 @@ from cv_engine.rust_bridge import (
 _LOGGER = get_app_logger("gguf_model_manager")
 
 _GGUF_MAGIC = b"GGUF"
-_USER_AGENT = "AirTeachAI-ModelManager/1.0 (+https://github.com/ducnt2104/AirTeach-AI)"
+_USER_AGENT = "AirTeachAI-ModelManager/2.0"
 
 
 @dataclass(frozen=True)

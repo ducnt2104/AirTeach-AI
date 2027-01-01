@@ -1,6 +1,6 @@
 """
-AirTeach AI (DNT - Victer) — 4-Tier Zero-Stray-Stroke Drawing FSM
-=================================================================
+AirTeach AI — 4-Tier Zero-Stray-Stroke Drawing FSM
+==================================================
 Giải quyết triệt để lỗi vẽ thêm nét thừa khi nhấc/hủy bút:
 1. Schmitt Trigger (Ngưỡng kép chống rung):
    - pinch_ratio = dist(4, 8) / dist(0, 9)
@@ -47,9 +47,9 @@ class DrawingHudMode(str, Enum):
 PINCH_ENTER_THRESHOLD = 0.28
 PINCH_EXIT_THRESHOLD = 0.40
 PINCH_ENTER_MIN_FRAMES = 3
-TAIL_TRIM_MS = 105.0
+TAIL_TRIM_MS = 90.0
 TAIL_TRIM_MAX_POINTS = 4
-DRAWING_GRACE_PERIOD_MS = 220.0
+DRAWING_GRACE_PERIOD_MS = 150.0
 MAX_JUMP_DISTANCE_PX = 260.0
 INTERP_STEP_PX = 10.0
 CANCEL_HOLD_MS = 150.0
@@ -218,10 +218,12 @@ class ZeroStrayStrokeDrawingFsm:
         max_jump_distance: float = MAX_JUMP_DISTANCE_PX,
         interp_step_px: float = INTERP_STEP_PX,
         allow_index_point_draw: bool = False,
+        hysteresis_ms: float = 0.0,
     ) -> None:
         self.pinch_enter = float(pinch_enter)
         self.pinch_exit = float(pinch_exit)
         self.pinch_enter_frames = max(1, int(pinch_enter_frames))
+        self.hysteresis_ms = max(0.0, min(250.0, float(hysteresis_ms)))
         self.tail_trim_ms = max(90.0, min(120.0, float(tail_trim_ms)))
         self.cancel_hold_ms = float(cancel_hold_ms)
         self.pen_lock_cooldown_ms = float(pen_lock_cooldown_ms)
@@ -235,6 +237,7 @@ class ZeroStrayStrokeDrawingFsm:
         self.buffer = StrokeRingBuffer()
 
         self._pinch_hold_count: int = 0
+        self._pinch_since_ms: Optional[float] = None
         self._draw_trigger_source: str = ""  # "PINCH" | "INDEX"
         self._locked_until_ms: float = -1e9
         self._last_commit_ms: float = -1e9
@@ -256,6 +259,7 @@ class ZeroStrayStrokeDrawingFsm:
         self.hud_mode = DrawingHudMode.HOVER
         self.buffer.clear()
         self._pinch_hold_count = 0
+        self._pinch_since_ms = None
         self._draw_trigger_source = ""
         self._locked_until_ms = -1e9
         self._last_commit_ms = -1e9
@@ -636,9 +640,13 @@ class ZeroStrayStrokeDrawingFsm:
         )
         index_draw_intent = self.allow_index_point_draw and pose_tag == "INDEX"
         if hand_present and cursor_xy is not None and (pinch_draw_intent or index_draw_intent):
+            if self._pinch_hold_count == 0:
+                self._pinch_since_ms = t_ms
             self._pinch_hold_count += 1
-            if self._pinch_hold_count >= self.pinch_enter_frames:
+            held_ms = t_ms - (self._pinch_since_ms if self._pinch_since_ms is not None else t_ms)
+            if self._pinch_hold_count >= self.pinch_enter_frames and held_ms >= self.hysteresis_ms:
                 self._pinch_hold_count = 0
+                self._pinch_since_ms = None
                 self._draw_trigger_source = "PINCH" if pinch_draw_intent else "INDEX"
                 self._index_release_streak = 0
                 self._index_release_since_ms = None
@@ -657,6 +665,7 @@ class ZeroStrayStrokeDrawingFsm:
                 )
         else:
             self._pinch_hold_count = 0
+            self._pinch_since_ms = None
 
         # Pan or Idle-Palm / Fist-Scrub Erase Mode
         if hand_present and pose_tag == "OPEN_PALM" and not can_trigger_cancel and t_ms >= self._eraser_suppress_until_ms:

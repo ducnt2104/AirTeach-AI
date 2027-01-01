@@ -190,7 +190,14 @@ from cv_engine.document_presenter import (
 )
 from cv_engine.gguf_model_manager import LocalAiManagerDialog, get_models_storage_dir, list_downloaded_models
 from cv_engine.radial_pie_menu import RadialPieMenuOverlay
-from cv_engine.rust_bridge import HAS_RUST_CORE, RUST_CORE_VERSION, auto_balance_classroom_frame_fast
+from cv_engine.rust_bridge import (
+    HAS_RUST_CORE,
+    RUST_CORE_VERSION,
+    auto_balance_classroom_frame_fast,
+    make_atomic_frame_slot,
+    map_landmark_to_canvas_fast,
+    map_landmarks_batch_to_canvas_fast,
+)
 from cv_engine.session_store import WhiteboardSessionStore, serialize_scene_objects
 from cv_engine.spotlight_tour import SpotlightTourOverlay, build_default_airteach_spotlight_steps
 from cv_engine.user_guide_dialog import GestureCheatSheetDialog, OnboardingTourDialog, UserGuideDialog
@@ -472,9 +479,7 @@ class VisionInferenceWorker(QThread):
         self._quick_calib_last_sec: int = -1
         self._quick_calib_samples: List[Dict[str, float]] = []
         self._was_pinched = False
-        self._frame_lock = threading.Lock()
-        self._latest_frame: Optional[np.ndarray] = None
-        self._frame_seq: int = 0
+        self._frame_slot = make_atomic_frame_slot()
         self._frame_event = threading.Event()
         self._capture_thread: Optional[CameraCaptureThread] = None
         self._cam_fps_smoothed: float = 0.0
@@ -571,104 +576,111 @@ class VisionInferenceWorker(QThread):
         return None
 
     def _capture_loop(self) -> None:
-        """Dedicated non-blocking camera capture thread keeping only the latest frame (zero queue buildup)."""
-        cap = None if self._camera_paused else self._open_camera(self.cam_idx)
+        """Dedicated non-blocking camera capture thread using Rust Single-Slot Atomic Ring Buffer (zero queue buildup)."""
+        cap = None
         paused_notice_sent = False
         no_cam_notice_sent = False
         cap_last_ts = time.perf_counter()
 
-        while self.running:
-            if self._camera_paused:
-                if cap is not None:
-                    cap.release()
-                    cap = None
-                    paused_notice_sent = False
-                with self._frame_lock:
-                    self._latest_frame = None
-                if not paused_notice_sent:
-                    paused_notice_sent = True
-                    self.frame_ready.emit({
-                        "ok": False,
-                        "paused": True,
-                        "cam_idx": self.cam_idx,
-                        "fps": 0.0,
-                        "qimage": None,
-                        "raw_bgr": None,
-                        "lighting": {"mean_luma": 0.0, "laplacian_var": 0.0, "condition": "PAUSED"},
-                        "face_bbox": None,
-                        "face_5pt": None,
-                        "face_emb_512": None,
-                        "liveness_diff": 0.0,
-                        "gesture": "IDLE",
-                        "pose_tag": "IDLE",
-                        "pinch_ratio": None,
-                        "cursor_norm": None,
-                        "left_pan_active": False,
-                    })
-                time.sleep(0.05)
-                continue
+        try:
+            cap = None if self._camera_paused else self._open_camera(self.cam_idx)
+            while self.running:
+                if self._camera_paused:
+                    if cap is not None:
+                        cap.release()
+                        cap = None
+                        paused_notice_sent = False
+                    self._frame_slot.reset()
+                    if not paused_notice_sent:
+                        paused_notice_sent = True
+                        self.frame_ready.emit({
+                            "ok": False,
+                            "paused": True,
+                            "cam_idx": self.cam_idx,
+                            "fps": 0.0,
+                            "qimage": None,
+                            "raw_bgr": None,
+                            "lighting": {"mean_luma": 0.0, "laplacian_var": 0.0, "condition": "PAUSED"},
+                            "face_bbox": None,
+                            "face_5pt": None,
+                            "face_emb_512": None,
+                            "liveness_diff": 0.0,
+                            "gesture": "IDLE",
+                            "pose_tag": "IDLE",
+                            "pinch_ratio": None,
+                            "cursor_norm": None,
+                            "left_pan_active": False,
+                        })
+                    time.sleep(0.05)
+                    continue
 
-            paused_notice_sent = False
-            if self._switch_requested is not None or self._reopen_requested:
-                if self._switch_requested is not None:
-                    self.cam_idx = self._switch_requested
-                    self._switch_requested = None
-                self._reopen_requested = False
-                if cap is not None:
-                    cap.release()
-                cap = self._open_camera(self.cam_idx)
+                paused_notice_sent = False
+                if self._switch_requested is not None or self._reopen_requested:
+                    if self._switch_requested is not None:
+                        self.cam_idx = self._switch_requested
+                        self._switch_requested = None
+                    self._reopen_requested = False
+                    if cap is not None:
+                        cap.release()
+                    cap = self._open_camera(self.cam_idx)
+                    no_cam_notice_sent = False
+                    self._frame_slot.reset()
+
+                if cap is None or not cap.isOpened():
+                    if not no_cam_notice_sent:
+                        no_cam_notice_sent = True
+                        self.frame_ready.emit({
+                            "ok": False,
+                            "paused": False,
+                            "cam_idx": self.cam_idx,
+                            "fps": 0.0,
+                            "qimage": None,
+                            "raw_bgr": None,
+                            "lighting": {"mean_luma": 0.0, "laplacian_var": 0.0, "condition": "NO_CAM"},
+                            "face_bbox": None,
+                            "face_5pt": None,
+                            "face_emb_512": None,
+                            "liveness_diff": 0.0,
+                            "gesture": "IDLE",
+                            "pose_tag": "IDLE",
+                            "pinch_ratio": None,
+                            "cursor_norm": None,
+                            "left_pan_active": False,
+                        })
+                    time.sleep(0.25)
+                    cap = self._open_camera(self.cam_idx)
+                    continue
+
                 no_cam_notice_sent = False
-                with self._frame_lock:
-                    self._latest_frame = None
+                ok, frame = cap.read()
+                if not ok or frame is None or frame.size == 0:
+                    time.sleep(0.01)
+                    continue
 
-            if cap is None or not cap.isOpened():
-                if not no_cam_notice_sent:
-                    no_cam_notice_sent = True
-                    self.frame_ready.emit({
-                        "ok": False,
-                        "paused": False,
-                        "cam_idx": self.cam_idx,
-                        "fps": 0.0,
-                        "qimage": None,
-                        "raw_bgr": None,
-                        "lighting": {"mean_luma": 0.0, "laplacian_var": 0.0, "condition": "NO_CAM"},
-                        "face_bbox": None,
-                        "face_5pt": None,
-                        "face_emb_512": None,
-                        "liveness_diff": 0.0,
-                        "gesture": "IDLE",
-                        "pose_tag": "IDLE",
-                        "pinch_ratio": None,
-                        "cursor_norm": None,
-                        "left_pan_active": False,
-                    })
-                time.sleep(0.25)
-                cap = self._open_camera(self.cam_idx)
-                continue
+                ts_ns = time.perf_counter_ns()
+                now_cap = ts_ns * 1e-9
+                cap_dt = max(1e-3, now_cap - cap_last_ts)
+                cap_last_ts = now_cap
+                inst_cap_fps = min(120.0, 1.0 / cap_dt)
+                self._cam_fps_smoothed = (
+                    inst_cap_fps
+                    if self._cam_fps_smoothed <= 0.1
+                    else (0.85 * self._cam_fps_smoothed + 0.15 * inst_cap_fps)
+                )
 
-            no_cam_notice_sent = False
-            ok, frame = cap.read()
-            if not ok or frame is None or frame.size == 0:
-                time.sleep(0.01)
-                continue
-
-            now_cap = time.perf_counter()
-            cap_dt = max(1e-3, now_cap - cap_last_ts)
-            cap_last_ts = now_cap
-            inst_cap_fps = min(120.0, 1.0 / cap_dt)
-            self._cam_fps_smoothed = (
-                inst_cap_fps
-                if self._cam_fps_smoothed <= 0.1
-                else (0.85 * self._cam_fps_smoothed + 0.15 * inst_cap_fps)
-            )
-
-            with self._frame_lock:
-                self._latest_frame = frame
-                self._frame_seq += 1
-            self._frame_event.set()
-
-        if cap is not None:
-            cap.release()
+                frame_c = np.ascontiguousarray(frame, dtype=np.uint8)
+                fh, fw = frame_c.shape[:2]
+                fch = 1 if frame_c.ndim == 2 else int(frame_c.shape[2])
+                self._frame_slot.push_capture_frame(frame_c.tobytes(), int(fw), int(fh), int(fch), int(ts_ns))
+                self._frame_event.set()
+        except Exception as exc:
+            _LOGGER.exception("CameraCaptureThread loop error: %s", exc)
+        finally:
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception as exc:
+                    _LOGGER.warning("cap.release() note on capture exit: %s", exc)
 
     def run(self) -> None:
         vcfg = self.vision_cfg
@@ -717,16 +729,19 @@ class VisionInferenceWorker(QThread):
             roi_expand_factor=max(2.2, float(vcfg.hand_tracking.roi_expand_factor)),
             roi_padding_ratio=max(0.45, float(vcfg.hand_tracking.roi_padding_ratio)),
             roi_target_size=vcfg.hand_tracking.roi_target_size,
-            pinch_enter_ratio=0.32,
-            pinch_exit_ratio=0.42,
+            pinch_enter_ratio=vcfg.gesture_3d.pinch_enter_ratio,
+            pinch_exit_ratio=vcfg.gesture_3d.pinch_exit_ratio,
             palm_facing_min_z=vcfg.gesture_3d.palm_facing_min_z,
-            grace_period_sec=max(0.14, vcfg.gesture_3d.grace_period_ms / 1000.0),
+            grace_period_sec=max(0.12, vcfg.gesture_3d.grace_period_ms / 1000.0),
             voting_window_size=vcfg.gesture_3d.voting_window_size,
             voting_min_votes=vcfg.gesture_3d.voting_min_votes,
             one_euro_min_cutoff=vcfg.gesture_3d.one_euro_min_cutoff,
             one_euro_beta=vcfg.gesture_3d.one_euro_beta,
             one_euro_d_cutoff=vcfg.gesture_3d.one_euro_d_cutoff,
-            min_hold_sec=0.120,
+            drawing_min_cutoff=vcfg.gesture_3d.drawing_min_cutoff,
+            drawing_beta=vcfg.gesture_3d.drawing_beta,
+            deadzone_px=vcfg.gesture_3d.deadzone_px,
+            min_hold_sec=max(0.12, vcfg.gesture_3d.debounce_ms / 1000.0),
             model_complexity=dyn_complexity,
         )
         if not self.running:
@@ -757,7 +772,7 @@ class VisionInferenceWorker(QThread):
         prev_gray: Optional[np.ndarray] = None
         last_time = time.perf_counter()
         smoothed_fps = 0.0
-        last_processed_seq = -1
+        last_processed_frame_id = 0
         profile_ctrl = AutoProfileController(
             initial_profile=PerformanceProfile.BALANCED,
             auto_adapt=True,
@@ -791,11 +806,15 @@ class VisionInferenceWorker(QThread):
                 if self._is_processing:
                     continue
 
-                with self._frame_lock:
-                    if self._latest_frame is None or self._frame_seq == last_processed_seq:
-                        continue
-                    frame = self._latest_frame
-                    last_processed_seq = self._frame_seq
+                pulled = self._frame_slot.pull_latest_capture_frame(last_processed_frame_id)
+                if pulled is None:
+                    continue
+                frame_id, frame_ts_ns, cap_w, cap_h, cap_ch, raw_bytes = pulled
+                last_processed_frame_id = int(frame_id)
+                if cap_ch == 1:
+                    frame = np.frombuffer(raw_bytes, dtype=np.uint8).reshape((cap_h, cap_w))
+                else:
+                    frame = np.frombuffer(raw_bytes, dtype=np.uint8).reshape((cap_h, cap_w, cap_ch))
 
                 self._is_processing = True
                 try:
@@ -1005,15 +1024,18 @@ class VisionInferenceWorker(QThread):
                             accepted = bool(raw_h.get("accepted", True))
                             bone_col = (212, 245, 0) if accepted else (0, 140, 255)
                             joint_col = (64, 228, 254) if accepted else (0, 90, 255)
+                            proj_pts = map_landmarks_batch_to_canvas_fast(
+                                pts, w, h, disp_w, disp_h, mirror=False, dpi_scale=1.0
+                            )
                             for i, j in HAND_BONE_PAIRS:
-                                p1 = (int(pts[i][0] * disp_w), int(pts[i][1] * disp_h))
-                                p2 = (int(pts[j][0] * disp_w), int(pts[j][1] * disp_h))
+                                p1 = (int(round(proj_pts[i][0])), int(round(proj_pts[i][1])))
+                                p2 = (int(round(proj_pts[j][0])), int(round(proj_pts[j][1])))
                                 cv2.line(display_bgr, p1, p2, bone_col, bone_thick, cv2.LINE_AA)
-                            for idx, pt in enumerate(pts):
+                            for idx, pt in enumerate(proj_pts):
                                 r = tip_r if idx in (4, 8, 12, 16, 20) else joint_r
                                 cv2.circle(
                                     display_bgr,
-                                    (int(pt[0] * disp_w), int(pt[1] * disp_h)),
+                                    (int(round(pt[0])), int(round(pt[1]))),
                                     r,
                                     joint_col,
                                     -1,
@@ -1258,10 +1280,21 @@ class VisionInferenceWorker(QThread):
 
                     left_pan_active = dual_state.two_hand_mode == "DUAL_PALM_PAN"
 
-                    disp_rgb = cv2.cvtColor(display_bgr, cv2.COLOR_BGR2RGB)
+                    disp_rgb = np.ascontiguousarray(cv2.cvtColor(display_bgr, cv2.COLOR_BGR2RGB), dtype=np.uint8)
                     qimg = QImage(
                         disp_rgb.data, disp_w, disp_h, disp_rgb.strides[0], QImage.Format_RGB888
                     ).copy()
+                    self._frame_slot.publish_synced_pair(
+                        int(frame_id),
+                        int(frame_ts_ns),
+                        int(w),
+                        int(h),
+                        disp_rgb.tobytes(),
+                        int(disp_w),
+                        int(disp_h),
+                        "{}",
+                        int(frame_id),
+                    )
 
                     primary_telemetry = {
                         "cam_fps": round(self._cam_fps_smoothed or smoothed_fps, 1),
@@ -1310,6 +1343,12 @@ class VisionInferenceWorker(QThread):
                         "ok": True,
                         "paused": False,
                         "cam_idx": self.cam_idx,
+                        "frame_id": int(frame_id),
+                        "landmarks_frame_id": int(frame_id),
+                        "monotonic_timestamp_ns": int(frame_ts_ns),
+                        "cam_w": int(w),
+                        "cam_h": int(h),
+                        "mirror": False,
                         "fps": smoothed_fps,
                         "cam_fps": self._cam_fps_smoothed or smoothed_fps,
                         "qimage": qimg,
@@ -1353,7 +1392,7 @@ class VisionInferenceWorker(QThread):
                     self._is_processing = False
         finally:
             if self._capture_thread is not None and self._capture_thread.is_alive():
-                self._capture_thread.join(timeout=1.0)
+                self._capture_thread.join(timeout=5.0)
             pose_estimator.close()
             hand_engine.close()
             face_extractor.close()
@@ -2541,11 +2580,14 @@ class SmartboardCanvas(QWidget):
         self._radial_menu_gesture_triggered: bool = False
 
         self.drawing_fsm = ZeroStrayStrokeDrawingFsm(
-            pinch_enter=0.32,
-            pinch_exit=0.42,
-            tail_trim_ms=100.0,
+            pinch_enter=0.28,
+            pinch_exit=0.40,
+            tail_trim_ms=90.0,
+            grace_period_ms=150.0,
             allow_index_point_draw=True,
         )
+        self._last_rendered_frame_id: int = 0
+        self._last_cam_size: Optional[Tuple[int, int]] = None
         self.hud_mode: DrawingHudMode = DrawingHudMode.HOVER
         self.live_gesture_hud_text: str = ""
         self.live_gesture_hud_accent: str = NEON_CYAN
@@ -3785,11 +3827,23 @@ class SmartboardCanvas(QWidget):
         ).intersected(QRectF(0.0, 0.0, max(1.0, float(self.width())), max(1.0, float(self.height()))))
 
     def apply_60hz_extrapolated_cursor(self, cursor_norm: Tuple[float, float]) -> None:
-        """Ultra-low-latency 60Hz cursor position updater driven between CV inference ticks."""
+        """Causal canvas cursor updater mapped via authoritative Rust projection (no lead overshoot)."""
         if cursor_norm is None or len(cursor_norm) < 2:
             return
-        sx = float(cursor_norm[0]) * max(1, self.width())
-        sy = float(cursor_norm[1]) * max(1, self.height())
+        lw = float(max(1, self.width()))
+        lh = float(max(1, self.height()))
+        dpr = max(0.5, float(self.devicePixelRatioF() or 1.0))
+        cam_w, cam_h = self._last_cam_size if self._last_cam_size is not None else (lw, lh)
+        sx, sy = map_landmark_to_canvas_fast(
+            float(cursor_norm[0]),
+            float(cursor_norm[1]),
+            float(cam_w),
+            float(cam_h),
+            lw * dpr,
+            lh * dpr,
+            mirror=False,
+            dpi_scale=dpr,
+        )
         new_pos = QPointF(sx, sy)
         old_pos = self.cursor_pos
         if old_pos is not None and math.hypot(new_pos.x() - old_pos.x(), new_pos.y() - old_pos.y()) < 0.6:
@@ -4664,6 +4718,20 @@ class SmartboardCanvas(QWidget):
         return time.monotonic() * 1000.0
 
     def apply_cv_fsm_packet(self, pkt: dict) -> DrawingFsmUpdate:
+        # Strict Frame-Overlay Lock: reject mismatched or stale frame_id packets
+        raw_fid = pkt.get("frame_id")
+        if raw_fid is not None:
+            fid = int(raw_fid)
+            lm_fid = int(pkt.get("landmarks_frame_id", fid))
+            if fid != lm_fid or fid <= self._last_rendered_frame_id:
+                return DrawingFsmUpdate(
+                    hud_mode=self.hud_mode,
+                    action="DROP_STALE_FRAME",
+                    cursor_xy=None,
+                    pinch_ratio=pkt.get("pinch_ratio"),
+                )
+            self._last_rendered_frame_id = fid
+
         now_ms = self._now_ms()
         gesture = str(pkt.get("gesture", "IDLE"))
         pose_tag = str(pkt.get("pose_tag") or gesture or "IDLE")
@@ -4685,8 +4753,26 @@ class SmartboardCanvas(QWidget):
         old_cursor = self.cursor_pos
         cursor_px: Optional[Tuple[float, float]] = None
         if cursor_norm is not None:
-            sx = float(cursor_norm[0]) * max(1, self.width())
-            sy = float(cursor_norm[1]) * max(1, self.height())
+            lw = float(max(1, self.width()))
+            lh = float(max(1, self.height()))
+            dpr = max(0.5, float(self.devicePixelRatioF() or 1.0))
+            pkt_cw = pkt.get("cam_w")
+            pkt_ch = pkt.get("cam_h")
+            if pkt_cw is not None and pkt_ch is not None and float(pkt_cw) > 0 and float(pkt_ch) > 0:
+                cam_w, cam_h = float(pkt_cw), float(pkt_ch)
+                self._last_cam_size = (int(cam_w), int(cam_h))
+            else:
+                cam_w, cam_h = lw, lh
+            sx, sy = map_landmark_to_canvas_fast(
+                float(cursor_norm[0]),
+                float(cursor_norm[1]),
+                cam_w,
+                cam_h,
+                lw * dpr,
+                lh * dpr,
+                mirror=bool(pkt.get("mirror", False)),
+                dpi_scale=dpr,
+            )
             self.cursor_pos = QPointF(sx, sy)
             bpt = self._map_board_to_page_canon(
                 self._screen_to_board(self.cursor_pos),
@@ -7044,10 +7130,11 @@ class AirTeachMainWindow(QMainWindow):
             min_cutoff=max(8.0, float(_g3_cfg.one_euro_min_cutoff)),
             beta=float(_g3_cfg.one_euro_beta),
             d_cutoff=float(_g3_cfg.one_euro_d_cutoff),
+            precision_lock=True,
         )
+        # Frame-Overlay Lock: keep timer handle for lifecycle compatibility without mutating cursor ahead of frame_id
         self.cursor_60hz_timer = QTimer(self)
         self.cursor_60hz_timer.timeout.connect(self._on_60hz_cursor_tick)
-        self.cursor_60hz_timer.start(16)
 
         self._app_event_filter_installed = False
         qapp_inst = QApplication.instance()
@@ -9919,12 +10006,9 @@ class AirTeachMainWindow(QMainWindow):
                 try:
                     if hasattr(worker, "isRunning") and worker.isRunning():
                         worker.requestInterruption()
-                        if attr == "warmup_worker":
-                            # Never TerminateThread a worker performing Python imports (would leak _imp lock)
-                            worker.wait(5000)
-                        elif not worker.wait(1500):
-                            worker.terminate()
-                            worker.wait(200)
+                        wait_ms = 5000 if attr == "warmup_worker" else 2500
+                        if not worker.wait(wait_ms):
+                            _LOGGER.warning("worker %s still finishing cleanly after %dms", attr, wait_ms)
                 except Exception as exc:
                     _LOGGER.warning("worker %s stop error: %s", attr, exc)
         if getattr(self, "_app_event_filter_installed", False):

@@ -1,6 +1,6 @@
 {
   "app_name": "AirTeach AI",
-  "organization": "DNT - Victer",
+  "organization": "AirTeach AI",
   "tagline": "Bảng Trắng Thông Minh Không Chạm • Rust Core & AI Cloud/Local",
   "tools": {
     "select": "Chọn Object (V)",
