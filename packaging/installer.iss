@@ -22,6 +22,7 @@ SetupIconFile=..\assets\icons\airteach.ico
 UninstallDisplayIcon={app}\AirTeachAI.exe
 UninstallDisplayName={#MyAppName}
 PrivilegesRequired=lowest
+CloseApplications=force
 WizardStyle=modern
 Compression=lzma2/max
 SolidCompression=yes
@@ -105,7 +106,7 @@ Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"; 
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon; IconFilename: "{app}\assets\icons\airteach.ico"
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "Mở {#MyAppName} ngay"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Description: "Mở {#MyAppName} ngay"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\__pycache__"

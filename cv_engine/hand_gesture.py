@@ -1663,8 +1663,9 @@ class HandGestureEngine:
                 from cv_engine.app_paths import ensure_concurrent_futures_eager
 
                 ensure_concurrent_futures_eager()
+                model_bytes = Path(model_path).read_bytes()
                 opts = mp_vision.HandLandmarkerOptions(
-                    base_options=mp_python.BaseOptions(model_asset_path=str(model_path)),
+                    base_options=mp_python.BaseOptions(model_asset_buffer=model_bytes),
                     running_mode=mp_vision.RunningMode.IMAGE,
                     num_hands=self.num_hands,
                     min_hand_detection_confidence=self.min_detection_confidence,

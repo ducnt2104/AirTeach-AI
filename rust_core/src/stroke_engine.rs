@@ -150,8 +150,10 @@ pub fn resample_arc_length_core(pts: Vec<(f64, f64)>, n: usize) -> Vec<(f64, f64
             i += 1;
         }
     }
-    while out.len() < n {
-        out.push(*pts.last().unwrap());
+    if let Some(&tail_pt) = pts.last() {
+        while out.len() < n {
+            out.push(tail_pt);
+        }
     }
     out.truncate(n);
     out
@@ -391,7 +393,10 @@ pub fn process_smart_ink_core(
             continue;
         }
         let p_first = seg[0];
-        let p_last = *seg.last().unwrap();
+        let p_last = match seg.last() {
+            Some(&pt) => pt,
+            None => continue,
+        };
         let simplified = if seg.len() >= 4 && rdp_epsilon > 0.05 {
             rdp_simplify_core(seg, rdp_epsilon)
         } else {
@@ -516,11 +521,15 @@ pub fn snap_geometric_shape_core(
     }
     let mut clean = vec![pts[0]];
     for p in pts.into_iter().skip(1) {
-        let last = clean.last().unwrap();
-        let dx = p.0 - last.0;
-        let dy = p.1 - last.1;
-        if dx * dx + dy * dy >= 0.36 {
-            clean.push(p);
+        if !p.0.is_finite() || !p.1.is_finite() {
+            continue;
+        }
+        if let Some(last) = clean.last() {
+            let dx = p.0 - last.0;
+            let dy = p.1 - last.1;
+            if dx * dx + dy * dy >= 0.36 {
+                clean.push(p);
+            }
         }
     }
     if clean.len() < 3 {
@@ -545,7 +554,11 @@ pub fn snap_geometric_shape_core(
     for w in clean.windows(2) {
         total_len += (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
     }
-    let gap = (clean[0].0 - clean.last().unwrap().0).hypot(clean[0].1 - clean.last().unwrap().1);
+    let clean_tail = match clean.last() {
+        Some(&pt) => pt,
+        None => return ("FREEHAND".to_string(), 0.0, false, clean),
+    };
+    let gap = (clean[0].0 - clean_tail.0).hypot(clean[0].1 - clean_tail.1);
     let is_closed =
         gap <= closed_gap_ratio * total_len.min(bbox_diag * 2.2) || gap <= 0.22 * bbox_diag;
 
@@ -706,7 +719,7 @@ pub fn snap_geometric_shape_core(
                 (0.0, 1.0)
             };
             let p0_proj = (clean[0].0 - mx) * ux + (clean[0].1 - my) * uy;
-            let p1_proj = (clean.last().unwrap().0 - mx) * ux + (clean.last().unwrap().1 - my) * uy;
+            let p1_proj = (clean_tail.0 - mx) * ux + (clean_tail.1 - my) * uy;
             if p1_proj < p0_proj {
                 ux = -ux;
                 uy = -uy;
@@ -800,10 +813,8 @@ pub fn snap_geometric_shape_core(
     let mut best_rms = f64::INFINITY;
     for &frac in &[0.032_f64, 0.045, 0.058, 0.072] {
         let mut verts = rdp_simplify_core(closed_loop.clone(), (peri * frac).max(5.0));
-        if verts.len() >= 2 {
-            let f = verts[0];
-            let l = *verts.last().unwrap();
-            if (f.0 - l.0).hypot(f.1 - l.1) < (bbox_diag * 0.12).max(8.0) {
+        if let (Some(&f), Some(&l)) = (verts.first(), verts.last()) {
+            if verts.len() >= 2 && (f.0 - l.0).hypot(f.1 - l.1) < (bbox_diag * 0.12).max(8.0) {
                 verts.pop();
             }
         }
@@ -1014,8 +1025,10 @@ pub fn hit_test_objects_rs(
                     return Some(id.clone());
                 }
                 if obj_type == "shape" && pts.len() >= 4 {
-                    let first = pts[0];
-                    let last = *pts.last().unwrap();
+                    let (first, last) = match (pts.first(), pts.last()) {
+                        (Some(&f), Some(&l)) => (f, l),
+                        _ => continue,
+                    };
                     if (first.0 - last.0).hypot(first.1 - last.1) <= 12.0 {
                         let mut inside = false;
                         let mut j = pts.len() - 1;

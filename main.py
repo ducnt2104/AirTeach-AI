@@ -25,6 +25,32 @@ from typing import Optional, List, Sequence, Tuple, Dict, Any
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
 os.environ["GLOG_minloglevel"] = "3"
 
+# Step 0: Enable low-level fault handler & DLL search priority BEFORE importing Qt, OpenCV, MediaPipe, or Rust!
+from cv_engine.app_paths import (
+    SingleInstanceGuard,
+    enable_low_level_crash_guard,
+    ensure_concurrent_futures_eager,
+    flush_all_logs,
+    get_app_logger,
+    get_config_file_path,
+    get_crash_log_path,
+    get_resource_path,
+    get_user_data_dir,
+    install_global_excepthook,
+    install_qt_message_handler,
+    mark_startup_completed,
+    notify_isolated_runtime_error,
+    register_runtime_error_toast_callback,
+    resource_path,
+    set_windows_app_user_model_id,
+    setup_app_logging,
+    show_windows_startup_error_dialog,
+    write_crash_record,
+)
+
+enable_low_level_crash_guard()
+ensure_concurrent_futures_eager()
+
 import cv2
 import numpy as np
 
@@ -40,6 +66,8 @@ from PySide6.QtCore import (
     QBuffer,
     QIODevice,
 )
+
+install_qt_message_handler()
 from PySide6.QtGui import (
     QImage,
     QIcon,
@@ -206,10 +234,14 @@ from cv_engine.rust_bridge import (
 )
 from src.ai.model_manager import ModelManager, TeacherAiManagerDialog
 from src.render.ar_3d_renderer import AR3DGeometryViewport
-from src.ui.first_run_wizard import FirstRunTeacherWizard, should_show_first_run_wizard
+from src.ui.first_run_wizard import (
+    FirstRunTeacherWizard,
+    HardwareCheckResult,
+    should_show_first_run_wizard,
+)
 from src.ui.floating_dock import AppWorkMode, CollapsibleFloatingDock
 from src.ui.voice_status_bar import VoiceStatusOverlayBar
-from src.voice.voice_controller import ThreeTierVoiceController
+from src.voice.voice_controller import CommandDispatcher, ThreeTierVoiceController
 from cv_engine.session_store import WhiteboardSessionStore, serialize_scene_objects
 from cv_engine.spotlight_tour import SpotlightTourOverlay, build_default_airteach_spotlight_steps
 from cv_engine.user_guide_dialog import GestureCheatSheetDialog, OnboardingTourDialog, UserGuideDialog
@@ -235,18 +267,6 @@ from cv_engine.output_sanitizer import (
     StreamingSanitizer,
     render_latex_to_png_bytes,
 )
-from cv_engine.app_paths import (
-    ensure_concurrent_futures_eager,
-    get_app_logger,
-    get_config_file_path,
-    get_user_data_dir,
-    install_global_excepthook,
-    resource_path,
-    set_windows_app_user_model_id,
-    setup_app_logging,
-)
-
-ensure_concurrent_futures_eager()
 from cv_engine.performance_pipeline import (
     AutoProfileController,
     DirtyCanvasBackingTracker,
@@ -277,8 +297,7 @@ def _load_dotenv_if_present(env_path: Optional[Path] = None) -> None:
     if env_path is not None:
         candidates = [env_path]
     else:
-        exe_env = Path(sys.executable).resolve().parent / ".env" if getattr(sys, "frozen", False) else Path(__file__).resolve().parent / ".env"
-        candidates = [exe_env, get_user_data_dir() / ".env"]
+        candidates = [get_user_data_dir() / ".env", get_resource_path(".env")]
     for path in candidates:
         if not path.exists():
             continue
@@ -536,10 +555,15 @@ class VisionInferenceWorker(QThread):
         self._was_pinched = False
         self._frame_slot = make_atomic_frame_slot()
         self._frame_event = threading.Event()
+        self._retry_event = threading.Event()
         self._capture_thread: Optional[CameraCaptureThread] = None
         self._cam_fps_smoothed: float = 0.0
         self._last_swipe_dir: Optional[str] = None
         self._last_swipe_until: float = 0.0
+        self._camera_connected: bool = False
+        self._active_backend_name: str = ""
+        self._last_camera_error_vi: str = ""
+        self._allow_auto_index_fallback: bool = True
 
     def request_auto_calibration(self) -> None:
         self._calibrate_requested = True
@@ -585,49 +609,136 @@ class VisionInferenceWorker(QThread):
 
     def select_camera(self, idx: int) -> None:
         self._camera_paused = False
-        self._switch_requested = idx
+        self._allow_auto_index_fallback = False
+        self._switch_requested = int(idx)
+        self._retry_event.set()
+
+    def retry_camera_connection(self, preferred_idx: Optional[int] = None) -> None:
+        """Manually trigger an immediate multi-backend / multi-index camera reconnection."""
+        self._camera_paused = False
+        self._allow_auto_index_fallback = preferred_idx is None
+        if preferred_idx is not None:
+            self._switch_requested = int(preferred_idx)
+        else:
+            self._reopen_requested = True
+        self._retry_event.set()
 
     def release_camera_hardware(self) -> None:
         """Pause streaming and immediately invoke `cap.release()` on next loop tick."""
         self._camera_paused = True
+        self._retry_event.set()
 
     def resume_camera_hardware(self) -> None:
         self._camera_paused = False
+        self._retry_event.set()
 
     def stop(self) -> None:
         self.running = False
+        self._retry_event.set()
         self._frame_event.set()
-        if not self.wait(6000):
-            _LOGGER.warning("CameraHandWorker.stop() waited 6000ms for capture/CV teardown.")
+        if self._capture_thread is not None and self._capture_thread.is_alive():
+            if self._capture_thread is not threading.current_thread():
+                self._capture_thread.join(timeout=2.0)
+        if not self.wait(2000):
+            _LOGGER.warning("CameraHandWorker.stop() waited 2000ms for capture/CV teardown.")
 
-    def _open_camera(self, idx: int) -> Optional[cv2.VideoCapture]:
+    def _open_camera(self, idx: int, *, allow_index_fallback: bool = True) -> Optional[cv2.VideoCapture]:
         req_w = self.vision_cfg.camera.hd_width if self.prefer_hd else self.vision_cfg.camera.width
         req_h = self.vision_cfg.camera.hd_height if self.prefer_hd else self.vision_cfg.camera.height
         if sys.platform == "win32":
-            backends = [cv2.CAP_DSHOW, cv2.CAP_MSMF, cv2.CAP_ANY]
+            backends = [
+                (cv2.CAP_DSHOW, "DirectShow"),
+                (cv2.CAP_MSMF, "MediaFoundation"),
+                (cv2.CAP_ANY, "Auto"),
+            ]
         elif sys.platform.startswith("linux"):
-            backends = [cv2.CAP_V4L2, cv2.CAP_ANY]
+            backends = [(cv2.CAP_V4L2, "V4L2"), (cv2.CAP_ANY, "Auto")]
         else:
-            backends = [cv2.CAP_ANY]
-        for backend in backends:
-            if not self.running:
-                return None
-            cap = cv2.VideoCapture(idx, backend)
-            if cap.isOpened():
-                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                if sys.platform == "win32" and backend == cv2.CAP_DSHOW:
-                    # Request MJPG before resolution/FPS so USB webcams unlock 30-60 FPS instead of YUY2 15fps
+            backends = [(cv2.CAP_ANY, "Auto")]
+
+        candidate_indices = [int(idx)]
+        if allow_index_fallback:
+            for alt_idx in (0, 1, 2):
+                if alt_idx not in candidate_indices:
+                    candidate_indices.append(alt_idx)
+
+        saw_opened_but_no_frames = False
+        for cand_idx in candidate_indices:
+            for backend, backend_label in backends:
+                if not self.running or self._camera_paused:
+                    return None
+                fourcc_trials = ("MJPG", "") if (sys.platform == "win32" and backend == cv2.CAP_DSHOW) else ("",)
+                for fourcc_tag in fourcc_trials:
+                    if not self.running or self._camera_paused:
+                        return None
+                    cap = None
                     try:
-                        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-                    except Exception:
-                        pass
-                cap.set(cv2.CAP_PROP_FRAME_WIDTH, req_w)
-                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, req_h)
-                cap.set(cv2.CAP_PROP_FPS, self.vision_cfg.camera.target_fps)
-                ok, test_frame = cap.read()
-                if ok and test_frame is not None and test_frame.size > 0:
-                    return cap
-                cap.release()
+                        cap = cv2.VideoCapture(cand_idx, backend)
+                        if not cap or not cap.isOpened():
+                            if cap is not None:
+                                cap.release()
+                            continue
+                        saw_opened_but_no_frames = True
+                        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                        if fourcc_tag:
+                            try:
+                                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc_tag))
+                            except Exception as fc_exc:
+                                _LOGGER.debug("FOURCC %s setup note on cam %d: %s", fourcc_tag, cand_idx, fc_exc)
+                        cap.set(cv2.CAP_PROP_FRAME_WIDTH, req_w)
+                        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, req_h)
+                        cap.set(cv2.CAP_PROP_FPS, self.vision_cfg.camera.target_fps)
+
+                        # Read and validate 3 real warmup frames before accepting camera stream
+                        valid_frames = 0
+                        for _ in range(6):
+                            if not self.running or self._camera_paused:
+                                break
+                            ok, test_frame = cap.read()
+                            if (
+                                ok
+                                and test_frame is not None
+                                and test_frame.size > 0
+                                and test_frame.shape[0] >= 60
+                                and test_frame.shape[1] >= 80
+                            ):
+                                valid_frames += 1
+                                if valid_frames >= 3:
+                                    self.cam_idx = cand_idx
+                                    self._camera_connected = True
+                                    self._active_backend_name = backend_label
+                                    self._last_camera_error_vi = ""
+                                    _LOGGER.info(
+                                        "Camera %d opened cleanly via %s (%s, %dx%d).",
+                                        cand_idx,
+                                        backend_label,
+                                        fourcc_tag or "native",
+                                        int(test_frame.shape[1]),
+                                        int(test_frame.shape[0]),
+                                    )
+                                    return cap
+                            time.sleep(0.015)
+                        cap.release()
+                    except Exception as exc:
+                        _LOGGER.warning("Camera open attempt failed (cam=%d, backend=%s): %s", cand_idx, backend_label, exc)
+                        if cap is not None:
+                            try:
+                                cap.release()
+                            except Exception:
+                                pass
+
+        self._camera_connected = False
+        self._active_backend_name = ""
+        if saw_opened_but_no_frames:
+            self._last_camera_error_vi = (
+                f"Camera {idx} đang bận hoặc bị ứng dụng khác (Zoom, Teams, Trình duyệt) chiếm giữ. "
+                "Vui lòng đóng ứng dụng đang dùng Camera hoặc chọn Camera khác rồi bấm 'Thử kết nối lại Camera'."
+            )
+        else:
+            self._last_camera_error_vi = (
+                "Chưa mở được Camera (chưa cắm Webcam, tắt quyền Camera trong Windows Privacy hoặc thiết bị đang bận). "
+                "Thầy/cô vẫn dùng Bảng trắng, Hình 3D & Trợ lý bình thường hoặc bấm 'Thử kết nối lại Camera'."
+            )
         return None
 
     def _capture_loop(self) -> None:
@@ -636,14 +747,21 @@ class VisionInferenceWorker(QThread):
         paused_notice_sent = False
         no_cam_notice_sent = False
         cap_last_ts = time.perf_counter()
+        reconnect_backoff_sec = 2.0
+        consecutive_read_failures = 0
 
         try:
-            cap = None if self._camera_paused else self._open_camera(self.cam_idx)
+            cap = (
+                None
+                if self._camera_paused
+                else self._open_camera(self.cam_idx, allow_index_fallback=self._allow_auto_index_fallback)
+            )
             while self.running:
                 if self._camera_paused:
                     if cap is not None:
                         cap.release()
                         cap = None
+                        self._camera_connected = False
                         paused_notice_sent = False
                     self._frame_slot.reset()
                     if not paused_notice_sent:
@@ -666,7 +784,8 @@ class VisionInferenceWorker(QThread):
                             "cursor_norm": None,
                             "left_pan_active": False,
                         })
-                    time.sleep(0.05)
+                    self._retry_event.wait(timeout=0.10)
+                    self._retry_event.clear()
                     continue
 
                 paused_notice_sent = False
@@ -677,11 +796,19 @@ class VisionInferenceWorker(QThread):
                     self._reopen_requested = False
                     if cap is not None:
                         cap.release()
-                    cap = self._open_camera(self.cam_idx)
+                        cap = None
+                    self._camera_connected = False
+                    cap = self._open_camera(
+                        self.cam_idx,
+                        allow_index_fallback=self._allow_auto_index_fallback,
+                    )
                     no_cam_notice_sent = False
+                    reconnect_backoff_sec = 2.0
+                    consecutive_read_failures = 0
                     self._frame_slot.reset()
 
                 if cap is None or not cap.isOpened():
+                    self._camera_connected = False
                     if not no_cam_notice_sent:
                         no_cam_notice_sent = True
                         self.frame_ready.emit({
@@ -691,6 +818,7 @@ class VisionInferenceWorker(QThread):
                             "fps": 0.0,
                             "qimage": None,
                             "raw_bgr": None,
+                            "camera_error_vi": self._last_camera_error_vi,
                             "lighting": {"mean_luma": 0.0, "laplacian_var": 0.0, "condition": "NO_CAM"},
                             "face_bbox": None,
                             "face_5pt": None,
@@ -702,15 +830,35 @@ class VisionInferenceWorker(QThread):
                             "cursor_norm": None,
                             "left_pan_active": False,
                         })
-                    time.sleep(0.25)
-                    cap = self._open_camera(self.cam_idx)
+                    self._retry_event.wait(timeout=reconnect_backoff_sec)
+                    self._retry_event.clear()
+                    if not self.running or self._camera_paused:
+                        continue
+                    reconnect_backoff_sec = min(5.0, reconnect_backoff_sec * 1.35)
+                    cap = self._open_camera(
+                        self.cam_idx,
+                        allow_index_fallback=self._allow_auto_index_fallback,
+                    )
                     continue
 
                 no_cam_notice_sent = False
+                reconnect_backoff_sec = 2.0
                 ok, frame = cap.read()
                 if not ok or frame is None or frame.size == 0:
-                    time.sleep(0.01)
+                    consecutive_read_failures += 1
+                    if consecutive_read_failures >= 30:
+                        _LOGGER.warning("Camera %d lost stream after 30 failed reads; reopening cleanly.", self.cam_idx)
+                        cap.release()
+                        cap = None
+                        self._camera_connected = False
+                        consecutive_read_failures = 0
+                        self._last_camera_error_vi = (
+                            f"Tín hiệu Camera {self.cam_idx} vừa bị ngắt. Ứng dụng đang tự kết nối lại hoặc bấm 'Thử kết nối lại Camera'."
+                        )
+                    else:
+                        time.sleep(0.015)
                     continue
+                consecutive_read_failures = 0
 
                 ts_ns = time.perf_counter_ns()
                 now_cap = ts_ns * 1e-9
@@ -738,6 +886,11 @@ class VisionInferenceWorker(QThread):
                     _LOGGER.warning("cap.release() note on capture exit: %s", exc)
 
     def run(self) -> None:
+        # Start physical camera warmup immediately in parallel with MediaPipe/SFace model loading
+        # so the teacher sees live video in < 2s instead of waiting sequentially.
+        self._capture_thread = CameraCaptureThread(self)
+        self._capture_thread.start()
+
         vcfg = self.vision_cfg
         face_extractor = ArcFace512Extractor(models_dir=MODELS_DIR, min_detection_confidence=0.45)
         exposure_ctrl = AdaptiveExposureController(
@@ -814,15 +967,12 @@ class VisionInferenceWorker(QThread):
                 "qimage": None,
                 "raw_bgr": None,
                 "lighting": {"mean_luma": 0.0, "laplacian_var": 0.0, "condition": "ERR_MODEL"},
-                "error_msg": hand_engine.init_error or "Lỗi khởi tạo MediaPipe HandLandmarker",
+                "error_msg": hand_engine.init_error or "Lỗi khởi tạo bộ nhận diện bàn tay",
                 "gesture": "IDLE",
                 "pose_tag": "IDLE",
                 "cursor_norm": None,
                 "nav_event": None,
             })
-
-        self._capture_thread = CameraCaptureThread(self)
-        self._capture_thread.start()
 
         prev_gray: Optional[np.ndarray] = None
         last_time = time.perf_counter()
@@ -1446,8 +1596,10 @@ class VisionInferenceWorker(QThread):
                 finally:
                     self._is_processing = False
         finally:
+            self.running = False
+            self._retry_event.set()
             if self._capture_thread is not None and self._capture_thread.is_alive():
-                self._capture_thread.join(timeout=5.0)
+                self._capture_thread.join(timeout=2.0)
             pose_estimator.close()
             hand_engine.close()
             face_extractor.close()
@@ -1782,16 +1934,22 @@ class AuthGateWidget(QWidget):
         cam_hdr.addWidget(self.cam_title_lbl)
         cam_hdr.addStretch(1)
 
+        self.auth_cam_combo = QComboBox()
+        self.auth_cam_combo.setFixedHeight(28)
+        for idx in (0, 1, 2):
+            self.auth_cam_combo.addItem(f"Camera {idx}", idx)
+        self.auth_cam_combo.currentIndexChanged.connect(self._on_auth_camera_selected)
+        cam_hdr.addWidget(self.auth_cam_combo)
+
+        self.auth_cam_retry_btn = QPushButton("Thử kết nối lại Camera")
+        self.auth_cam_retry_btn.setFixedHeight(28)
+        self.auth_cam_retry_btn.clicked.connect(self._on_retry_auth_camera)
+        cam_hdr.addWidget(self.auth_cam_retry_btn)
+
         self.cam_power_btn = QPushButton("Tắt/Mở Cam")
         self.cam_power_btn.setFixedHeight(28)
         self.cam_power_btn.clicked.connect(self._on_toggle_auth_camera)
         cam_hdr.addWidget(self.cam_power_btn)
-
-        for idx in (0, 1):
-            btn = QPushButton(f"Cam {idx}")
-            btn.setFixedSize(58, 28)
-            btn.clicked.connect(lambda _=False, i=idx: self.cam_worker.select_camera(i))
-            cam_hdr.addWidget(btn)
         left_layout.addLayout(cam_hdr)
 
         self.cam_preview_lbl = QLabel()
@@ -1917,6 +2075,14 @@ class AuthGateWidget(QWidget):
         footer_lbl.setStyleSheet(f"font-size: 11px; color: {TEXT_MUTED};")
         root.addWidget(footer_lbl)
 
+    def _on_auth_camera_selected(self, combo_idx: int) -> None:
+        cam_idx = int(self.auth_cam_combo.itemData(combo_idx) or 0)
+        self.cam_worker.select_camera(cam_idx)
+
+    def _on_retry_auth_camera(self) -> None:
+        self.cam_preview_lbl.setText("Đang thử kết nối lại Camera (DirectShow / MediaFoundation)...")
+        self.cam_worker.retry_camera_connection()
+
     def _on_toggle_auth_camera(self) -> None:
         if self.cam_worker._camera_paused:
             self.cam_worker.resume_camera_hardware()
@@ -1957,13 +2123,25 @@ class AuthGateWidget(QWidget):
             self.cam_power_btn.setText("Bật Cam")
             self.cam_preview_lbl.setPixmap(QPixmap())
             self.cam_preview_lbl.setText(
-                "Camera đã giải phóng an toàn.\nBấm [Bật Cam] khi cần quét Face ID."
+                "Camera đã giải phóng an toàn.\nBấm [Bật Cam] hoặc [Thử kết nối lại Camera] khi cần quét khuôn mặt."
             )
             return
 
+        active_cam_idx = int(pkt.get("cam_idx") or 0)
+        if hasattr(self, "auth_cam_combo") and 0 <= active_cam_idx < self.auth_cam_combo.count():
+            if self.auth_cam_combo.currentIndex() != active_cam_idx:
+                self.auth_cam_combo.blockSignals(True)
+                self.auth_cam_combo.setCurrentIndex(active_cam_idx)
+                self.auth_cam_combo.blockSignals(False)
+
         if qimg is None:
             self.cam_preview_lbl.setPixmap(QPixmap())
-            self.cam_preview_lbl.setText("Chưa tìm thấy Webcam.\nHãy chọn Cam 0 / Cam 1.")
+            reason_vi = str(
+                pkt.get("camera_error_vi")
+                or pkt.get("error_msg")
+                or "Chưa mở được Camera. Vui lòng kiểm tra kết nối Webcam, chọn Camera 0/1/2 hoặc bấm 'Thử kết nối lại Camera'."
+            )
+            self.cam_preview_lbl.setText(reason_vi)
             return
 
         self.cam_power_btn.setText("Tắt Cam")
@@ -2214,6 +2392,7 @@ class MiniCameraHudOverlay(QFrame):
 
     calibrate_clicked = Signal()
     gesture_map_clicked = Signal()
+    retry_camera_clicked = Signal()
     close_clicked = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
@@ -2283,6 +2462,16 @@ class MiniCameraHudOverlay(QFrame):
         self.gesture_map_btn.clicked.connect(self.gesture_map_clicked.emit)
         vbox.addWidget(self.gesture_map_btn)
 
+        self.retry_cam_btn = QPushButton("Thử kết nối lại Camera")
+        self.retry_cam_btn.setFixedHeight(24)
+        self.retry_cam_btn.setToolTip("Quét lại các cổng Camera 0 / 1 / 2 để khôi phục nhận diện cử chỉ")
+        self.retry_cam_btn.setStyleSheet(
+            f"background: {ALERT_ROSE}; color: {TEXT_LIGHT}; border: none; border-radius: 6px; font-size: 10px; font-weight: 700; padding: 0 5px;"
+        )
+        self.retry_cam_btn.clicked.connect(self.retry_camera_clicked.emit)
+        self.retry_cam_btn.setVisible(False)
+        vbox.addWidget(self.retry_cam_btn)
+
         self.info_lbl = QLabel("Cử chỉ: Chờ tay • Chuột sẵn sàng")
         self.info_lbl.setWordWrap(True)
         self.info_lbl.setStyleSheet(
@@ -2336,12 +2525,15 @@ class MiniCameraHudOverlay(QFrame):
         if paused:
             self.cam_lbl.setPixmap(QPixmap())
             self.cam_lbl.setText("Camera đang tạm tắt\n🖱 Chuột / Cảm ứng sẵn sàng")
+            self.retry_cam_btn.setVisible(True)
         elif qimg is not None:
             scaled = qimg.scaled(198, 124, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             self.cam_lbl.setPixmap(QPixmap.fromImage(scaled))
+            self.retry_cam_btn.setVisible(False)
         else:
             self.cam_lbl.setPixmap(QPixmap())
-            self.cam_lbl.setText("🖱 Chế độ Chuột / Cảm ứng\n(Không có Webcam)")
+            self.cam_lbl.setText("Chưa kết nối được Camera\n🖱 Chuột / Bảng vẽ vẫn hoạt động")
+            self.retry_cam_btn.setVisible(True)
 
 
 class SlideThumbnailStrip(QFrame):
@@ -7069,6 +7261,10 @@ class ApiKeyOnboardingDialog(QDialog):
 
 
 class AirTeachMainWindow(QMainWindow):
+    _runtime_toast_signal = Signal(str)
+    _activate_window_signal = Signal()
+    _e2e_query_signal = Signal(str, object)
+
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("AirTeach AI — Bảng Giảng Dạy Thông Minh")
@@ -7122,12 +7318,19 @@ class AirTeachMainWindow(QMainWindow):
         self.vu_db: float = -60.0
         self.audio_stream: Optional[Any] = None
         self._shutting_down: bool = False
+        self._first_run_wizard: Optional[FirstRunTeacherWizard] = None
+        self._single_instance_guard: Optional[SingleInstanceGuard] = None
+
+        self._runtime_toast_signal.connect(self._show_runtime_isolated_toast, Qt.ConnectionType.QueuedConnection)
+        self._activate_window_signal.connect(self.bring_window_to_front, Qt.ConnectionType.QueuedConnection)
+        self._e2e_query_signal.connect(self._handle_e2e_query_on_main_thread, Qt.ConnectionType.QueuedConnection)
+        register_runtime_error_toast_callback(lambda msg: self._runtime_toast_signal.emit(str(msg)))
 
         self.cam_worker = CameraHandWorker(0)
         self.cam_worker.set_pointer_sensitivity(self.pointer_sensitivity)
-        self.cam_worker.frame_ready.connect(self._on_camera_packet)
-        self.cam_worker.calibration_done.connect(self._on_calibration_done)
-        self.cam_worker.calibration_progress.connect(self._on_calibration_progress)
+        self.cam_worker.frame_ready.connect(self._on_camera_packet, Qt.ConnectionType.QueuedConnection)
+        self.cam_worker.calibration_done.connect(self._on_calibration_done, Qt.ConnectionType.QueuedConnection)
+        self.cam_worker.calibration_progress.connect(self._on_calibration_progress, Qt.ConnectionType.QueuedConnection)
 
         self.stack = QStackedWidget()
         self.setCentralWidget(self.stack)
@@ -7188,16 +7391,33 @@ class AirTeachMainWindow(QMainWindow):
         self.ptt_voice_shortcut = QShortcut(QKeySequence("Ctrl+Space"), self)
         self.ptt_voice_shortcut.activated.connect(self._on_push_to_talk_triggered)
 
-        # 3-Tier Offline Vietnamese Voice Controller (Wake Word -> VAD+ASR -> Lecture Gate + Local AI Executor)
-        self.voice_controller = ThreeTierVoiceController(
-            command_dispatcher=self._dispatch_voice_command,
-            enable_chime=os.environ.get("QT_QPA_PLATFORM") != "offscreen",
+        # Authoritative Main-Thread CommandDispatcher + 3-Tier Offline Vietnamese Voice Controller
+        self.command_dispatcher = CommandDispatcher(
+            ui_handler=self._dispatch_voice_command,
+            on_feedback_toast=self._show_voice_feedback_toast,
+            on_error_toast=self._show_runtime_isolated_toast,
             parent=self,
         )
-        self.voice_controller.wake_state_changed.connect(self.voice_status_bar.set_wake_state)
-        self.voice_controller.transcript_recognized.connect(self.voice_status_bar.set_recognized_transcript)
-        self.voice_controller.command_executed.connect(self._on_voice_command_executed_feedback)
-        self.voice_controller.device_notice.connect(self._on_voice_device_notice)
+        self.mode_floating_dock.geometry_action.connect(self.command_dispatcher)
+
+        self.voice_controller = ThreeTierVoiceController(
+            main_thread_dispatcher=self.command_dispatcher,
+            enable_chime=os.environ.get("QT_QPA_PLATFORM") != "offscreen",
+            defer_asr_load=True,
+            parent=self,
+        )
+        self.voice_controller.wake_state_changed.connect(
+            self.voice_status_bar.set_wake_state,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self.voice_controller.transcript_recognized.connect(
+            self.voice_status_bar.set_recognized_transcript,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self.voice_controller.device_notice.connect(
+            self._on_voice_device_notice,
+            Qt.ConnectionType.QueuedConnection,
+        )
         self.voice_status_bar.mic_clicked.connect(self._on_push_to_talk_triggered)
         self.voice_status_bar.command_submitted.connect(self._on_keyboard_voice_command)
 
@@ -7663,11 +7883,12 @@ class AirTeachMainWindow(QMainWindow):
 
         cam_ctrl_row = QHBoxLayout()
         cam_ctrl_row.setSpacing(5)
-        for c_idx in (0, 1):
-            b = QPushButton(f"Cam {c_idx}")
-            b.setFixedHeight(26)
-            b.clicked.connect(lambda _=False, i=c_idx: self.cam_worker.select_camera(i))
-            cam_ctrl_row.addWidget(b, stretch=1)
+        self.studio_cam_combo = QComboBox()
+        self.studio_cam_combo.setFixedHeight(26)
+        for c_idx in (0, 1, 2):
+            self.studio_cam_combo.addItem(f"Camera {c_idx}", c_idx)
+        self.studio_cam_combo.currentIndexChanged.connect(self._on_studio_camera_selected)
+        cam_ctrl_row.addWidget(self.studio_cam_combo, stretch=1)
 
         self.cam_hw_btn = QPushButton("Tắt Cam")
         self.cam_hw_btn.setFixedHeight(26)
@@ -7675,6 +7896,12 @@ class AirTeachMainWindow(QMainWindow):
         self.cam_hw_btn.clicked.connect(self._on_toggle_camera_hardware)
         cam_ctrl_row.addWidget(self.cam_hw_btn, stretch=1)
         l_layout.addLayout(cam_ctrl_row)
+
+        self.studio_cam_retry_btn = QPushButton("🔄 Thử kết nối lại Camera")
+        self.studio_cam_retry_btn.setFixedHeight(26)
+        self.studio_cam_retry_btn.setToolTip("Thử mở lại Camera qua DirectShow / MediaFoundation trên các cổng 0, 1, 2")
+        self.studio_cam_retry_btn.clicked.connect(self._on_retry_camera_connection)
+        l_layout.addWidget(self.studio_cam_retry_btn)
 
         cam_opt_row = QHBoxLayout()
         cam_opt_row.setSpacing(5)
@@ -7830,6 +8057,7 @@ class AirTeachMainWindow(QMainWindow):
         self.canvas.drawing_activity_changed.connect(self._on_drawing_activity_changed)
         self.canvas.mini_hud.calibrate_clicked.connect(self._on_quick_calibration_3s)
         self.canvas.mini_hud.gesture_map_clicked.connect(self._on_show_gesture_cheat_sheet)
+        self.canvas.mini_hud.retry_camera_clicked.connect(self._on_retry_camera_connection)
         self.canvas.mini_hud.close_clicked.connect(lambda: self._set_mini_hud_visible(False))
         self.mode_stack.addWidget(self.canvas)
 
@@ -7840,7 +8068,6 @@ class AirTeachMainWindow(QMainWindow):
         # Floating Bottom Teacher Controls: 4-Mode Dock + Subtle Voice Status & Command Input Overlay
         self.mode_floating_dock = CollapsibleFloatingDock(self.mode_stack, initial_mode=AppWorkMode.WHITEBOARD)
         self.mode_floating_dock.mode_changed.connect(self._on_work_mode_changed)
-        self.mode_floating_dock.geometry_action.connect(self._dispatch_voice_command)
         self.mode_floating_dock.collapsed_changed.connect(lambda _c: self._reposition_studio_overlays())
         self.mode_floating_dock.raise_()
 
@@ -8445,17 +8672,115 @@ class AirTeachMainWindow(QMainWindow):
 
     def _on_keyboard_voice_command(self, text: str) -> None:
         if hasattr(self, "voice_controller") and text.strip():
-            self.voice_controller.process_text_command(text, from_keyboard=True)
+            self.voice_controller.enqueue_text_command(text, from_keyboard=True)
 
-    def _on_voice_command_executed_feedback(self, _cmd: Dict[str, Any], feedback_vi: str) -> None:
+    def _show_voice_feedback_toast(self, feedback_vi: str) -> None:
         if feedback_vi and hasattr(self, "voice_status_bar"):
             self.voice_status_bar.show_confirmation_toast(feedback_vi)
+
+    def _show_runtime_isolated_toast(self, message_vi: str) -> None:
+        if not message_vi or self._shutting_down:
+            return
+        if hasattr(self, "voice_status_bar") and self.voice_status_bar is not None:
+            self.voice_status_bar.show_device_notice(message_vi)
+        if hasattr(self, "canvas") and self.canvas is not None:
+            self.canvas.show_gesture_toast(message_vi, duration_ms=2600.0)
+
+    def _on_voice_command_executed_feedback(self, _cmd: Dict[str, Any], feedback_vi: str) -> None:
+        self._show_voice_feedback_toast(feedback_vi)
 
     def _on_voice_device_notice(self, message_vi: str) -> None:
         if message_vi and hasattr(self, "voice_status_bar"):
             self.voice_status_bar.show_device_notice(message_vi)
         if message_vi and hasattr(self, "canvas"):
             self.canvas.show_gesture_toast(message_vi, duration_ms=2400.0)
+
+    def _on_studio_camera_selected(self, combo_idx: int) -> None:
+        if not hasattr(self, "studio_cam_combo"):
+            return
+        cam_idx = int(self.studio_cam_combo.itemData(combo_idx) or 0)
+        self.cam_worker.select_camera(cam_idx)
+
+    def _on_retry_camera_connection(self) -> None:
+        self.cam_worker.retry_camera_connection()
+        if hasattr(self, "cam_hw_btn"):
+            self.cam_hw_btn.setText("Tắt Cam")
+        if hasattr(self, "canvas") and self.canvas is not None:
+            self.canvas.show_gesture_toast("Đang thử kết nối lại Camera (0 / 1 / 2)...", duration_ms=1600.0)
+
+    def request_window_activation_threadsafe(self) -> None:
+        self._activate_window_signal.emit()
+
+    def handle_e2e_ipc_request(self, raw_cmd: str) -> str:
+        """Loopback E2E verification endpoint (active only when `AIRTEACH_E2E_IPC=1`)."""
+        if raw_cmd.startswith("VOICE:"):
+            utterance = raw_cmd[len("VOICE:"):].strip()
+            if not self.voice_controller.is_running:
+                self.voice_controller.start(enable_microphone=False)
+            self.voice_controller._task_queue.put_nowait(
+                ("transcript", {"text": utterance, "wake_triggered": True, "confidence": 0.96})
+            )
+            return json.dumps({"queued": True, "utterance": utterance}, ensure_ascii=False)
+
+        box: Dict[str, Any] = {"done": threading.Event(), "payload": "{}"}
+        self._e2e_query_signal.emit(raw_cmd, box)
+        box["done"].wait(timeout=3.0)
+        return str(box["payload"])
+
+    def _handle_e2e_query_on_main_thread(self, raw_cmd: str, box: object) -> None:
+        if not isinstance(box, dict):
+            return
+        try:
+            if raw_cmd == "ENTER_STUDIO":
+                self.stack.setCurrentIndex(1)
+                self.cam_worker.set_auth_mode(False)
+                if not self.voice_controller.is_running:
+                    self.voice_controller.start(enable_microphone=False)
+                box["payload"] = json.dumps({"ok": True, "screen": 1})
+            elif raw_cmd == "CLOSE":
+                QTimer.singleShot(20, self.close)
+                box["payload"] = json.dumps({"ok": True, "closing": True})
+            else:
+                scene_state = self.ar_3d_viewport.get_scene_state() if hasattr(self, "ar_3d_viewport") else {}
+                scene_summary = {k: v for k, v in scene_state.items() if k != "snapshot"}
+                box["payload"] = json.dumps(
+                    {
+                        "ok": True,
+                        "pid": os.getpid(),
+                        "window_visible": bool(self.isVisible()),
+                        "screen_index": int(self.stack.currentIndex()),
+                        "work_mode": self.active_work_mode.value,
+                        "camera_connected": bool(self.cam_worker._camera_connected),
+                        "camera_idx": int(self.cam_worker.cam_idx),
+                        "camera_backend": str(self.cam_worker._active_backend_name),
+                        "camera_error_vi": str(self.cam_worker._last_camera_error_vi),
+                        "scene_3d": scene_summary,
+                    },
+                    ensure_ascii=False,
+                )
+        except Exception as exc:
+            box["payload"] = json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        finally:
+            ev = box.get("done")
+            if isinstance(ev, threading.Event):
+                ev.set()
+
+    def bring_window_to_front(self) -> None:
+        if self._shutting_down:
+            return
+        self.showNormal()
+        self.setWindowState((self.windowState() & ~Qt.WindowState.WindowMinimized) | Qt.WindowState.WindowActive)
+        self.raise_()
+        self.activateWindow()
+        if sys.platform == "win32":
+            try:
+                import ctypes
+
+                hwnd = int(self.winId())
+                ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                ctypes.windll.user32.SetForegroundWindow(hwnd)
+            except Exception as exc:
+                _LOGGER.debug("SetForegroundWindow note: %s", exc)
 
     def _dispatch_voice_command(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
         """Dispatch structured voice/dock commands to Studio mode, 3D AR Viewport, or Whiteboard."""
@@ -8749,10 +9074,17 @@ class AirTeachMainWindow(QMainWindow):
         paused: bool = bool(pkt.get("paused", False))
         light: Dict[str, Any] = pkt.get("lighting") or {}
         fps: float = float(pkt.get("fps") or 0.0)
+        cam_err_vi: str = str(pkt.get("camera_error_vi") or "").strip()
+        active_cam_idx = int(pkt.get("cam_idx") or 0)
+        if hasattr(self, "studio_cam_combo") and 0 <= active_cam_idx < self.studio_cam_combo.count():
+            if self.studio_cam_combo.currentIndex() != active_cam_idx:
+                self.studio_cam_combo.blockSignals(True)
+                self.studio_cam_combo.setCurrentIndex(active_cam_idx)
+                self.studio_cam_combo.blockSignals(False)
 
         if paused:
             self.pip_cam_lbl.setPixmap(QPixmap())
-            self.pip_cam_lbl.setText("Camera đã giải phóng an toàn")
+            self.pip_cam_lbl.setText("Camera đang tạm tắt")
         elif qimg is not None:
             scaled = qimg.scaled(248, 158, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             self.pip_cam_lbl.setPixmap(QPixmap.fromImage(scaled))
@@ -8760,7 +9092,8 @@ class AirTeachMainWindow(QMainWindow):
                 self.ar_3d_viewport.set_camera_frame(qimg)
         else:
             self.pip_cam_lbl.setPixmap(QPixmap())
-            self.pip_cam_lbl.setText("Chưa kết nối Webcam")
+            self.pip_cam_lbl.setWordWrap(True)
+            self.pip_cam_lbl.setText(cam_err_vi or "Chưa kết nối được Camera. Hãy chọn Camera 0/1/2 hoặc bấm Thử kết nối lại.")
 
         # Update 3D AR Viewport hands & 2-hand 3D orbit/zoom/Neon strings when active
         if self.active_work_mode in (AppWorkMode.GEOMETRY_3D, AppWorkMode.NEON_STRINGS):
@@ -10251,6 +10584,50 @@ class AirTeachMainWindow(QMainWindow):
         self.gemini_worker.status_changed.connect(self._on_worker_status_changed)
         self.gemini_worker.start()
 
+    def _probe_hardware_non_conflicting(self) -> HardwareCheckResult:
+        """
+        Inspect active webcam status from `self.cam_worker` WITHOUT opening a competing
+        `cv2.VideoCapture(0)` handle, while probing microphones safely via `sounddevice`.
+        """
+        deadline = time.monotonic() + 2.2
+        while time.monotonic() < deadline and not self._shutting_down:
+            if self.cam_worker._camera_connected or self.cam_worker._last_camera_error_vi:
+                break
+            time.sleep(0.08)
+
+        cam_ok = bool(self.cam_worker._camera_connected)
+        cam_indices = (int(self.cam_worker.cam_idx),) if cam_ok else ()
+        cam_note = "" if cam_ok else (self.cam_worker._last_camera_error_vi or "Chưa mở được máy ảnh.")
+
+        mic_count = 0
+        default_mic_name = ""
+        mic_note = ""
+        try:
+            if _ensure_sounddevice() and sd is not None:
+                devices = sd.query_devices()
+                input_devs = [d for d in devices if int(d.get("max_input_channels", 0) or 0) > 0]
+                mic_count = len(input_devs)
+                if mic_count > 0:
+                    try:
+                        def_in = sd.query_devices(kind="input")
+                        default_mic_name = str(def_in.get("name", "")).strip()
+                    except Exception:
+                        default_mic_name = str(input_devs[0].get("name", "")).strip()
+            else:
+                mic_note = "Chưa tìm thấy thiết bị thu âm đang hoạt động."
+        except Exception as exc:
+            _LOGGER.debug("Microphone non-conflicting probe note: %s", exc)
+            mic_note = "Chưa tìm thấy thiết bị thu âm đang hoạt động."
+
+        return HardwareCheckResult(
+            camera_count=len(cam_indices),
+            camera_indices=cam_indices,
+            mic_count=mic_count,
+            default_mic_name=default_mic_name,
+            camera_note=cam_note,
+            mic_note=mic_note,
+        )
+
     def _maybe_show_first_run_onboarding(self) -> None:
         if (
             self._shutting_down
@@ -10267,24 +10644,45 @@ class AirTeachMainWindow(QMainWindow):
                     first_run_wizard_done=bool(updated.get("first_run_wizard_done", True)),
                     onboarding_skipped=bool(updated.get("onboarding_skipped", False)),
                 ),
+                hardware_probe_fn=self._probe_hardware_non_conflicting,
             )
             wiz.request_download_tier.connect(lambda _tier: self._on_open_local_ai_manager())
-            wiz.exec()
+            self._first_run_wizard = wiz
+            # Use non-blocking window-modal `.open()` instead of nested `.exec()` so
+            # WM_CLOSE / closeEvent on the main window is never deadlocked.
+            wiz.open()
             return
         needs_tour = str(cfg.get("tour_completed", "")).lower() not in ("true", "1")
         if needs_tour:
             self.start_spotlight_tour(0)
 
     def shutdown_resources(self) -> None:
-        """Idempotent clean shutdown of Webcam, Audio, Timers, and Worker QThreads."""
+        """Idempotent clean shutdown of Webcam, Audio, Timers, Subprocesses, and Worker Threads (< 2.5s)."""
         if self._shutting_down:
             return
         self._shutting_down = True
+        register_runtime_error_toast_callback(None)
+
+        # Close any open child dialogs (such as FirstRunTeacherWizard) so no modal loop blocks exit
+        for dlg in self.findChildren(QDialog):
+            try:
+                if dlg.isVisible():
+                    dlg.close()
+            except Exception as dlg_exc:
+                _LOGGER.debug("Child dialog close note: %s", dlg_exc)
+
         if self.spotlight_overlay is not None:
             try:
                 self.spotlight_overlay.hide()
-            except Exception:
-                pass
+            except Exception as sp_exc:
+                _LOGGER.debug("spotlight_overlay hide note: %s", sp_exc)
+
+        if hasattr(self, "ar_3d_viewport") and self.ar_3d_viewport is not None:
+            try:
+                self.ar_3d_viewport.stop_animation_loop()
+            except Exception as vp_exc:
+                _LOGGER.debug("ar_3d_viewport stop note: %s", vp_exc)
+
         for timer_attr in (
             "ui_timer",
             "cursor_60hz_timer",
@@ -10301,6 +10699,7 @@ class AirTeachMainWindow(QMainWindow):
                     tmr.stop()
                 except Exception as exc:
                     _LOGGER.warning("%s stop error: %s", timer_attr, exc)
+
         # Flush final auto-save snapshot cleanly before closing resources
         try:
             if hasattr(self, "canvas") and hasattr(self, "session_store"):
@@ -10309,10 +10708,11 @@ class AirTeachMainWindow(QMainWindow):
                     self.session_store.save_session(snap, session_key="latest")
         except Exception as exc:
             _LOGGER.debug("Final session auto-save note: %s", exc)
+
         self._stop_audio_stream()
         try:
             if hasattr(self, "voice_controller") and self.voice_controller is not None:
-                self.voice_controller.stop()
+                self.voice_controller.stop(timeout_sec=2.0)
         except Exception as exc:
             _LOGGER.warning("voice_controller stop note: %s", exc)
         try:
@@ -10323,15 +10723,21 @@ class AirTeachMainWindow(QMainWindow):
         try:
             if getattr(self, "tray_icon", None) is not None:
                 self.tray_icon.hide()
+                self.tray_icon.deleteLater()
+                self.tray_icon = None
         except Exception as exc:
             _LOGGER.debug("tray_icon hide note: %s", exc)
         try:
-            self.local_ai_manager.shutdown()
+            if hasattr(self.local_ai_manager, "shutdown"):
+                self.local_ai_manager.shutdown()
         except Exception as exc:
             _LOGGER.warning("local_ai_manager shutdown note: %s", exc)
         try:
             self.cam_worker.release_camera_hardware()
             self.cam_worker.stop()
+            if self.cam_worker.isRunning():
+                self.cam_worker.terminate()
+                self.cam_worker.wait(300)
         except Exception as exc:
             _LOGGER.warning("cam_worker stop error: %s", exc)
         for attr in ("warmup_worker", "gemini_worker", "hybrid_worker", "discovery_worker", "health_worker", "doc_import_worker", "voice_worker"):
@@ -10340,9 +10746,10 @@ class AirTeachMainWindow(QMainWindow):
                 try:
                     if hasattr(worker, "isRunning") and worker.isRunning():
                         worker.requestInterruption()
-                        wait_ms = 5000 if attr == "warmup_worker" else 2500
-                        if not worker.wait(wait_ms):
-                            _LOGGER.warning("worker %s still finishing cleanly after %dms", attr, wait_ms)
+                        if not worker.wait(1500):
+                            _LOGGER.warning("worker %s timed out after 1500ms; terminating cleanly", attr)
+                            worker.terminate()
+                            worker.wait(300)
                 except Exception as exc:
                     _LOGGER.warning("worker %s stop error: %s", attr, exc)
         if getattr(self, "_app_event_filter_installed", False):
@@ -10355,59 +10762,119 @@ class AirTeachMainWindow(QMainWindow):
                 self.canvas.lecture_doc.close()
             except Exception as exc:
                 _LOGGER.debug("lecture_doc close note during shutdown: %s", exc)
+        if self._single_instance_guard is not None:
+            try:
+                self._single_instance_guard.release()
+            except Exception as lock_exc:
+                _LOGGER.debug("SingleInstanceGuard release note: %s", lock_exc)
+            self._single_instance_guard = None
+        flush_all_logs()
 
     def closeEvent(self, event) -> None:
         self.shutdown_resources()
         super().closeEvent(event)
+        qapp_inst = QApplication.instance()
+        if qapp_inst is not None:
+            QTimer.singleShot(0, qapp_inst.quit)
+
+
+def _start_process_exit_watchdog(exit_code: int = 0, timeout_sec: float = 2.5) -> None:
+    """
+    Guarantee ZERO zombie `AirTeachAI.exe` background processes in Windows Task Manager:
+    if any C++/COM/driver thread blocks Python `atexit` past `timeout_sec`, call `os._exit(exit_code)`.
+    Skipped inside `pytest` test runners so in-process test sessions continue normally.
+    """
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+
+    def _watchdog() -> None:
+        time.sleep(max(0.5, float(timeout_sec)))
+        flush_all_logs()
+        os._exit(int(exit_code))
+
+    threading.Thread(target=_watchdog, name="AirTeachExitWatchdog", daemon=True).start()
 
 
 def main() -> None:
     smoke_test = "--smoke-test" in sys.argv
     if smoke_test:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    mark_startup_completed(False)
     set_windows_app_user_model_id()
     setup_app_logging()
-    install_global_excepthook()
-    app = QApplication(sys.argv)
-    if APP_LOGO_ICO.exists():
-        app.setWindowIcon(QIcon(str(APP_LOGO_ICO)))
-    fonts_dir = resource_path("assets/fonts")
-    for font_file in ("NotoSans-Regular.ttf", "NotoSans-Bold.ttf"):
-        fp = fonts_dir / font_file
-        if fp.exists():
-            QFontDatabase.addApplicationFont(str(fp))
-    QFont.insertSubstitutions("Segoe UI", ["Noto Sans", "Arial", "Tahoma"])
-    available_families = set(QFontDatabase.families())
-    for fam in ("Segoe UI", "Noto Sans", "Arial", "Tahoma"):
-        if fam in available_families:
-            app.setFont(QFont(fam, 10))
-            break
-    app.setStyleSheet(
-        f"""
-        QWidget {{ background-color: {BG_DARK}; color: {TEXT_LIGHT}; }}
-        QPushButton {{ background-color: {SURFACE_DARK}; color: {TEXT_LIGHT}; border: 1px solid {BORDER_SLATE}; border-radius: 6px; padding: 4px 8px; }}
-        QPushButton:hover {{ border: 1px solid {PRIMARY_INDIGO}; }}
-        QLineEdit, QComboBox {{ background-color: {BG_DARK}; color: {TEXT_LIGHT}; border: 1px solid {BORDER_SLATE}; border-radius: 6px; padding: 5px; }}
-        """
-    )
-    win = AirTeachMainWindow()
-    app.aboutToQuit.connect(win.shutdown_resources)
-    if smoke_test:
-        win.stack.setCurrentIndex(1)
+    enable_low_level_crash_guard()
+    install_qt_message_handler()
+
+    instance_guard = SingleInstanceGuard()
+    if not instance_guard.try_acquire_or_activate_existing():
+        # Existing instance is alive and has been signaled to activateWindow() / raise_()
+        flush_all_logs()
+        sys.exit(0)
+
+    try:
+        app = QApplication(sys.argv)
+        app.setQuitOnLastWindowClosed(True)
+        if APP_LOGO_ICO.exists():
+            app.setWindowIcon(QIcon(str(APP_LOGO_ICO)))
+        fonts_dir = resource_path("assets/fonts")
+        for font_file in ("NotoSans-Regular.ttf", "NotoSans-Bold.ttf"):
+            fp = fonts_dir / font_file
+            if fp.exists():
+                QFontDatabase.addApplicationFont(str(fp))
+        QFont.insertSubstitutions("Segoe UI", ["Noto Sans", "Arial", "Tahoma"])
+        available_families = set(QFontDatabase.families())
+        for fam in ("Segoe UI", "Noto Sans", "Arial", "Tahoma"):
+            if fam in available_families:
+                app.setFont(QFont(fam, 10))
+                break
+        app.setStyleSheet(
+            f"""
+            QWidget {{ background-color: {BG_DARK}; color: {TEXT_LIGHT}; }}
+            QPushButton {{ background-color: {SURFACE_DARK}; color: {TEXT_LIGHT}; border: 1px solid {BORDER_SLATE}; border-radius: 6px; padding: 4px 8px; }}
+            QPushButton:hover {{ border: 1px solid {PRIMARY_INDIGO}; }}
+            QLineEdit, QComboBox {{ background-color: {BG_DARK}; color: {TEXT_LIGHT}; border: 1px solid {BORDER_SLATE}; border-radius: 6px; padding: 5px; }}
+            """
+        )
+        win = AirTeachMainWindow()
+        win._single_instance_guard = instance_guard
+        instance_guard.set_activate_callback(win.request_window_activation_threadsafe)
+        instance_guard.set_e2e_command_callback(win.handle_e2e_ipc_request)
+        app.aboutToQuit.connect(win.shutdown_resources)
+        if smoke_test:
+            win.stack.setCurrentIndex(1)
+            win.show()
+            mark_startup_completed(True)
+
+            def _finish_smoke() -> None:
+                assert win.canvas is not None
+                assert win.canvas.mini_hud is not None
+                assert win.thumb_strip is not None
+                win.close()
+                print("SMOKE_TEST_OK", flush=True)
+                app.quit()
+
+            QTimer.singleShot(250, _finish_smoke)
+            rc = app.exec()
+            win.shutdown_resources()
+            _start_process_exit_watchdog(rc, timeout_sec=1.5)
+            sys.exit(rc)
+
         win.show()
+        mark_startup_completed(True)
+    except Exception as startup_exc:
+        instance_guard.release()
+        cpath = write_crash_record("STARTUP_FATAL", f"{type(startup_exc).__name__}: {startup_exc}", exc_info=startup_exc)
+        show_windows_startup_error_dialog(
+            "Không thể khởi động giao diện AirTeach AI. Vui lòng xem tệp nhật ký lỗi bên dưới.",
+            crash_path=cpath,
+        )
+        flush_all_logs()
+        sys.exit(1)
 
-        def _finish_smoke() -> None:
-            assert win.canvas is not None
-            assert win.canvas.mini_hud is not None
-            assert win.thumb_strip is not None
-            win.close()
-            print("SMOKE_TEST_OK", flush=True)
-            app.quit()
-
-        QTimer.singleShot(250, _finish_smoke)
-        sys.exit(app.exec())
-    win.show()
-    sys.exit(app.exec())
+    rc = app.exec()
+    win.shutdown_resources()
+    _start_process_exit_watchdog(rc, timeout_sec=2.5)
+    sys.exit(rc)
 
 
 if __name__ == "__main__":

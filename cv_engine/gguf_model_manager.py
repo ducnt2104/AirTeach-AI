@@ -217,20 +217,27 @@ CURATED_GGUF_CATALOG: Tuple[GgufModelSpec, ...] = (
 
 
 def get_models_storage_dir() -> Path:
-    """Return persistent directory `%APPDATA%/AirTeachAI/models` (with test override)."""
+    """Return persistent directory `%LOCALAPPDATA%/AirTeachAI/models` (with test override)."""
     override = os.environ.get("AIRTEACH_MODELS_DIR", "").strip()
     if override:
         target = Path(override).expanduser()
-    elif os.name == "nt":
-        appdata = os.environ.get("APPDATA", "").strip()
-        base = Path(appdata) if appdata else (Path.home() / "AppData" / "Roaming")
-        target = base / "AirTeachAI" / "models"
-    else:
-        xdg = os.environ.get("XDG_DATA_HOME", "").strip()
-        base = Path(xdg) if xdg else (Path.home() / ".local" / "share")
-        target = base / "AirTeachAI" / "models"
-    target.mkdir(parents=True, exist_ok=True)
-    return target
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+    try:
+        from cv_engine.app_paths import get_user_models_dir
+
+        return get_user_models_dir()
+    except Exception:
+        if os.name == "nt":
+            local_app = os.environ.get("LOCALAPPDATA", "").strip()
+            base = Path(local_app) if local_app else (Path.home() / "AppData" / "Local")
+            target = base / "AirTeachAI" / "models"
+        else:
+            xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+            base = Path(xdg) if xdg else (Path.home() / ".local" / "share")
+            target = base / "AirTeachAI" / "models"
+        target.mkdir(parents=True, exist_ok=True)
+        return target
 
 
 def normalize_model_download_url(raw_url: str) -> str:

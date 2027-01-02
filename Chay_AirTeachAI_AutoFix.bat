@@ -39,9 +39,9 @@ echo   Chuong trinh se thu su dung ban DLL dong goi san trong thu muc _internal.
 :vcredist_ready
 
 rem --- [2/4] Khoi tao thu muc du lieu AppData & kiem tra quyen Camera ---
-echo [2/4] Khoi tao thu muc du lieu nguoi dung tai %%APPDATA%%\AirTeachAI...
-set "APPDATA_ROOT=%APPDATA%\AirTeachAI"
-for %%D in ("" "\logs" "\doc_cache" "\face_embeddings" "\recordings" "\models") do (
+echo [2/4] Khoi tao thu muc du lieu nguoi dung tai %%LOCALAPPDATA%%\AirTeachAI...
+set "APPDATA_ROOT=%LOCALAPPDATA%\AirTeachAI"
+for %%D in ("" "\logs" "\doc_cache" "\face_embeddings" "\recordings" "\models" "\locks") do (
     if not exist "%APPDATA_ROOT%%%~D" mkdir "%APPDATA_ROOT%%%~D" >nul 2>&1
 )
 echo   [OK] Thu muc du lieu san sang: "%APPDATA_ROOT%"
@@ -121,8 +121,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
     "$vc1 = Test-Path (Join-Path $sys32 'vcruntime140.dll');" ^
     "$vc2 = Test-Path (Join-Path $sys32 'vcruntime140_1.dll');" ^
     "$vc3 = Test-Path (Join-Path $sys32 'msvcp140.dll');" ^
-    "$appRoot = Join-Path $env:APPDATA 'AirTeachAI';" ^
+    "$appRoot = Join-Path $env:LOCALAPPDATA 'AirTeachAI';" ^
     "$appLog = Join-Path $appRoot 'logs\app.log';" ^
+    "$crashLog = Join-Path $appRoot 'logs\crash.log';" ^
     "$lines = @(" ^
     "  '================ AIRTEACH AI - BAO CAO SU CO ================'," ^
     "  ('Thoi gian       : ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))," ^
@@ -141,9 +142,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
     "} else {" ^
     "  $lines += '--- Chua co file app.log (ung dung co the dung truoc khi vao Python main) ---';" ^
     "}" ^
-    "$outPath = $env:AIRTEACH_CRASH_LOG;" ^
+    "$outPath = Join-Path $appRoot 'logs\crash_report.txt';" ^
     "try { [System.IO.File]::WriteAllLines($outPath, $lines, [System.Text.UTF8Encoding]::new($false)); }" ^
-    "catch { $outPath = Join-Path $appRoot 'logs\crash_log.txt'; [System.IO.File]::WriteAllLines($outPath, $lines, [System.Text.UTF8Encoding]::new($false)); }" ^
+    "catch { $outPath = Join-Path $env:TEMP 'airteach_crash_report.txt'; [System.IO.File]::WriteAllLines($outPath, $lines, [System.Text.UTF8Encoding]::new($false)); }" ^
     "Write-Host '';" ^
     "Write-Host ('Da ghi bao cao su co tai: ' + $outPath) -ForegroundColor Yellow;" ^
     "$lines | ForEach-Object { Write-Host $_ }"

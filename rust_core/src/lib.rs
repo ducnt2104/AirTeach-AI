@@ -1,4 +1,5 @@
 mod downloader;
+mod ffi_guard;
 mod filters;
 mod geometry_3d;
 mod gesture_fsm;
