@@ -210,6 +210,37 @@ _MODE_LABELS_VI: Dict[str, str] = {
 
 
 @dataclass(frozen=True)
+class FrozenVoiceCommand:
+    """Immutable cross-thread voice command payload safe for Qt QueuedConnection marshaling."""
+
+    action: str
+    params_json: str = "{}"
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> "FrozenVoiceCommand":
+        act = str(raw.get("action") or "").strip().upper()
+        p = raw.get("params") if isinstance(raw.get("params"), dict) else {}
+        return cls(action=act, params_json=json.dumps(p, ensure_ascii=False, sort_keys=True))
+
+    def to_dict(self) -> Dict[str, Any]:
+        try:
+            params = json.loads(self.params_json) if self.params_json else {}
+        except Exception:
+            params = {}
+        return {"action": self.action, "params": params if isinstance(params, dict) else {}}
+
+
+@dataclass(frozen=True)
+class FrozenVoiceCommandBatch:
+    """Immutable ordered batch of validated commands posted from background threads to Main UI Thread."""
+
+    commands: Tuple[FrozenVoiceCommand, ...]
+    feedback_vi: str = ""
+    transcript: str = ""
+    source: str = "voice"
+
+
+@dataclass(frozen=True)
 class ExecutionOutcome:
     """Structured result from Tier-3 Voice Command Gate & Executor."""
 
@@ -534,6 +565,11 @@ def _parse_single_clause(raw_clause: str) -> Optional[Tuple[Dict[str, Any], str]
         return (
             {"action": "SET_SOLID", "params": {"solid": "CONE"}},
             f"Đã vẽ {_SOLID_LABELS_VI['CONE']}.",
+        )
+    if norm in ("ve hinh", "dung hinh", "ve hinh 3d", "dung hinh 3d", "mo hinh 3d"):
+        return (
+            {"action": "SWITCH_MODE", "params": {"mode": "GEOMETRY_3D"}},
+            "Đã mở không gian vẽ hình học 3D.",
         )
 
     # 7. Lines, Segments, Extend, Remove Element

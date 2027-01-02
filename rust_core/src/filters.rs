@@ -809,7 +809,15 @@ impl RustKalmanVelocityPredictor2D {
             self.last_meas = Some((meas_x, meas_y));
             return (meas_x, meas_y);
         }
-        let dt = (t_sec - self.last_t.unwrap()).clamp(1e-3, 0.25);
+        let prev_t = match self.last_t {
+            Some(t) if t.is_finite() => t,
+            _ => {
+                self.last_t = Some(t_sec);
+                self.last_meas = Some((meas_x, meas_y));
+                return (meas_x.clamp(0.0, 1.0), meas_y.clamp(0.0, 1.0));
+            }
+        };
+        let dt = (t_sec - prev_t).clamp(1e-3, 0.25);
         self.last_t = Some(t_sec);
         let (prev_mx, prev_my) = self.last_meas.unwrap_or((self.x, self.y));
         self.last_meas = Some((meas_x, meas_y));

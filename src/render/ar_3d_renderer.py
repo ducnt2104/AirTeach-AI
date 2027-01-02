@@ -21,11 +21,12 @@ import json
 import logging
 import math
 import os
+import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-from PySide6.QtCore import QLineF, QMetaMethod, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QLineF, QMetaMethod, QPointF, QRectF, QThread, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -1154,10 +1155,25 @@ void main() {
 """
 
 
+def _is_finite_pt2(pt: Any) -> bool:
+    """Return True iff `pt` is a 2+ element coordinate pair with finite X and Y values."""
+    if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+        return False
+    try:
+        return math.isfinite(float(pt[0])) and math.isfinite(float(pt[1]))
+    except (TypeError, ValueError):
+        return False
+
+
 if HAS_QT_OPENGL and QOpenGLWidget is not None:
 
     class _OpenGLSurface(QOpenGLWidget):
-        """GPU-accelerated ModernGL + QPainter hybrid canvas surface."""
+        """
+        GPU-accelerated ModernGL + QPainter hybrid canvas surface.
+        Strictly allocates GL buffers/shaders ONLY inside `initializeGL()` / `paintGL()`,
+        brackets native GL calls with `QPainter.beginNativePainting()` / `endNativePainting()`,
+        and falls back automatically to 2D `QPainter` perspective projection on weak/incompatible GL drivers.
+        """
 
         def __init__(self, owner: "AR3DGeometryViewport") -> None:
             super().__init__(owner)
@@ -1165,11 +1181,30 @@ if HAS_QT_OPENGL and QOpenGLWidget is not None:
             self._mgl_ctx: Any = None
             self._bg_prog: Any = None
             self._bg_vao: Any = None
+            self._bg_vbo: Any = None
             self._gl_ready: bool = False
+            self._fallback_scheduled: bool = False
+
+        def _schedule_safe_fallback(self, reason: str) -> None:
+            self._gl_ready = False
+            if not self._fallback_scheduled:
+                self._fallback_scheduled = True
+                _LOGGER.warning("OpenGL 3D surface switching to safe QPainter projection fallback: %s", reason)
+                QTimer.singleShot(0, self._owner._on_opengl_fallback)
 
         def initializeGL(self) -> None:  # type: ignore[override]
             if not HAS_MODERNGL or moderngl is None:
-                self._gl_ready = False
+                self._schedule_safe_fallback("ModernGL unavailable")
+                return
+            qt_ctx = self.context()
+            if qt_ctx is None or not qt_ctx.isValid():
+                self._schedule_safe_fallback("Invalid QOpenGLContext")
+                return
+            fmt = qt_ctx.format()
+            if (fmt.majorVersion(), fmt.minorVersion()) < (3, 3):
+                self._schedule_safe_fallback(
+                    f"Driver OpenGL {fmt.majorVersion()}.{fmt.minorVersion()} < 3.3 required for GLSL 330"
+                )
                 return
             try:
                 ctx = moderngl.create_context()
@@ -1185,37 +1220,47 @@ if HAS_QT_OPENGL and QOpenGLWidget is not None:
                 vao = ctx.simple_vertex_array(prog, vbo, "in_pos")
                 self._mgl_ctx = ctx
                 self._bg_prog = prog
+                self._bg_vbo = vbo
                 self._bg_vao = vao
                 self._gl_ready = True
             except Exception as exc:
-                _LOGGER.warning("OpenGL ModernGL initialization fell back to QPainter: %s", exc)
-                self._gl_ready = False
-                QTimer.singleShot(0, self._owner._on_opengl_fallback)
+                self._schedule_safe_fallback(f"initializeGL exception: {exc}")
 
         def paintGL(self) -> None:  # type: ignore[override]
-            if self._gl_ready and self._mgl_ctx is not None and self._bg_vao is not None:
-                try:
-                    self._mgl_ctx.viewport = (
-                        0,
-                        0,
-                        max(1, int(self.width() * self.devicePixelRatioF())),
-                        max(1, int(self.height() * self.devicePixelRatioF())),
-                    )
-                    self._mgl_ctx.clear(0.043, 0.067, 0.125, 1.0)
-                    self._bg_prog["u_top_color"].value = (0.048, 0.095, 0.165)
-                    self._bg_prog["u_bottom_color"].value = (0.035, 0.055, 0.105)
-                    self._bg_vao.render(moderngl.TRIANGLE_STRIP)
-                except Exception as exc:
-                    _LOGGER.warning("ModernGL backdrop render skipped: %s", exc)
-
             painter = QPainter(self)
             try:
+                used_gl_bg = False
+                if (
+                    self._gl_ready
+                    and self._mgl_ctx is not None
+                    and self._bg_vao is not None
+                    and self._owner._camera_frame is None
+                ):
+                    painter.beginNativePainting()
+                    try:
+                        dpr = max(0.5, float(self.devicePixelRatioF()))
+                        self._mgl_ctx.viewport = (
+                            0,
+                            0,
+                            max(1, int(self.width() * dpr)),
+                            max(1, int(self.height() * dpr)),
+                        )
+                        self._mgl_ctx.clear(0.043, 0.067, 0.125, 1.0)
+                        self._bg_prog["u_top_color"].value = (0.048, 0.095, 0.165)
+                        self._bg_prog["u_bottom_color"].value = (0.035, 0.055, 0.105)
+                        self._bg_vao.render(moderngl.TRIANGLE_STRIP)
+                        used_gl_bg = True
+                    except Exception as exc:
+                        self._schedule_safe_fallback(f"paintGL ModernGL error: {exc}")
+                    finally:
+                        painter.endNativePainting()
+
                 self._owner._paint_frame(
                     painter,
-                    self.width(),
-                    self.height(),
-                    self.devicePixelRatioF(),
-                    skip_default_bg=self._gl_ready and self._owner._camera_frame is None,
+                    float(self.width()),
+                    float(self.height()),
+                    float(self.devicePixelRatioF()),
+                    skip_default_bg=used_gl_bg,
                 )
             finally:
                 painter.end()
@@ -1253,6 +1298,8 @@ class AR3DGeometryViewport(QWidget):
     """
 
     scene_updated = Signal(dict)
+    _marshaled_command = Signal(dict)
+    _marshaled_repaint = Signal()
 
     def __init__(
         self,
@@ -1288,6 +1335,8 @@ class AR3DGeometryViewport(QWidget):
         self._last_snapshot: Dict[str, Any] = {}
         self._snapshot_cache_key: Optional[Tuple[int, float, float, float]] = None
         self._scene_revision: int = 1
+        self._dirty: bool = True
+        self._scene_lock = threading.RLock()
         self._offscreen_buf: Optional[QImage] = None
         self._halo_label_cache: Dict[Tuple[str, str, int], QImage] = {}
         self._title_pill_cache: Dict[str, QImage] = {}
@@ -1365,6 +1414,26 @@ class AR3DGeometryViewport(QWidget):
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(max(8, int(round(1000.0 / max(30, target_fps)))))
         self._anim_timer.timeout.connect(self._on_animation_tick)
+        self._marshaled_command.connect(self.apply_command, Qt.ConnectionType.QueuedConnection)
+        self._marshaled_repaint.connect(self._trigger_main_thread_update, Qt.ConnectionType.QueuedConnection)
+
+    def _is_gui_thread(self) -> bool:
+        app = QApplication.instance()
+        target = app.thread() if app is not None else self.thread()
+        return QThread.currentThread() == target
+
+    def _trigger_main_thread_update(self) -> None:
+        self._surface.update()
+
+    def _mark_dirty_and_schedule_update(self, bump_scene: bool = False) -> None:
+        with self._scene_lock:
+            self._dirty = True
+            if bump_scene:
+                self._scene_revision += 1
+        if self._is_gui_thread():
+            self._surface.update()
+        else:
+            self._marshaled_repaint.emit()
 
     def _on_opengl_fallback(self) -> None:
         if not self._use_opengl:
@@ -1407,31 +1476,34 @@ class AR3DGeometryViewport(QWidget):
         self._surface.update()
 
     def set_camera_frame(self, qimage: Optional[QImage]) -> None:
-        """Attach the latest live camera frame for AR compositing."""
-        if qimage is None or qimage.isNull():
-            self._camera_frame = None
-        else:
-            if qimage.format() != QImage.Format.Format_ARGB32_Premultiplied:
-                self._camera_frame = qimage.convertToFormat(
-                    QImage.Format.Format_ARGB32_Premultiplied
-                )
+        """Attach the latest live camera frame for AR compositing (CPU-side only, marks dirty)."""
+        with self._scene_lock:
+            if qimage is None or qimage.isNull():
+                self._camera_frame = None
             else:
-                self._camera_frame = qimage
-            self._hands_cam_size = (
-                float(self._camera_frame.width()),
-                float(self._camera_frame.height()),
-            )
-        self._surface.update()
+                if qimage.format() != QImage.Format.Format_ARGB32_Premultiplied:
+                    self._camera_frame = qimage.convertToFormat(
+                        QImage.Format.Format_ARGB32_Premultiplied
+                    )
+                else:
+                    self._camera_frame = qimage
+                self._hands_cam_size = (
+                    float(self._camera_frame.width()),
+                    float(self._camera_frame.height()),
+                )
+        self._mark_dirty_and_schedule_update(bump_scene=False)
 
     def set_camera_dim_alpha(self, alpha: float) -> None:
         """Set translucent dark classroom chalkboard tint alpha (0.0 .. 0.92)."""
-        self._camera_dim_alpha = max(0.0, min(0.92, float(alpha)))
-        self._surface.update()
+        with self._scene_lock:
+            self._camera_dim_alpha = max(0.0, min(0.92, float(alpha)))
+        self._mark_dirty_and_schedule_update(bump_scene=False)
 
     def set_neon_strings_mode(self, enabled: bool) -> None:
         """Enable or disable 2-hand vibrating Neon Strings overlay mode."""
-        self._neon_strings_mode = bool(enabled)
-        self._surface.update()
+        with self._scene_lock:
+            self._neon_strings_mode = bool(enabled)
+        self._mark_dirty_and_schedule_update(bump_scene=False)
 
     def update_hands(
         self,
@@ -1442,31 +1514,38 @@ class AR3DGeometryViewport(QWidget):
         cam_size: Optional[Tuple[float, float]] = None,
         normalized: bool = True,
     ) -> None:
-        """Update left/right 21-joint hand landmarks and active interaction state."""
-        self._left_hand = (
-            [(float(p[0]), float(p[1]), float(p[2]) if len(p) > 2 else 0.0) for p in left_hand]
-            if left_hand
-            else None
-        )
-        self._right_hand = (
-            [(float(p[0]), float(p[1]), float(p[2]) if len(p) > 2 else 0.0) for p in right_hand]
-            if right_hand
-            else None
-        )
-        self._fsm_state = str(fsm_state or "POINTER")
-        self._hands_normalized = bool(normalized)
-        if cam_size is not None:
-            self._hands_cam_size = (float(cam_size[0]), float(cam_size[1]))
-        self._surface.update()
+        """Update left/right 21-joint hand landmarks and active interaction state (CPU-side)."""
+        with self._scene_lock:
+            self._left_hand = (
+                [(float(p[0]), float(p[1]), float(p[2]) if len(p) > 2 else 0.0) for p in left_hand]
+                if left_hand
+                else None
+            )
+            self._right_hand = (
+                [(float(p[0]), float(p[1]), float(p[2]) if len(p) > 2 else 0.0) for p in right_hand]
+                if right_hand
+                else None
+            )
+            self._fsm_state = str(fsm_state or "POINTER")
+            self._hands_normalized = bool(normalized)
+            if cam_size is not None:
+                self._hands_cam_size = (float(cam_size[0]), float(cam_size[1]))
+        self._mark_dirty_and_schedule_update(bump_scene=False)
 
     def apply_command(self, cmd_dict: Dict[str, Any]) -> Dict[str, Any]:
         """
-        Execute an atomic command dict against the 3D scene or viewport controls.
-        Supports both Rust `RustGeometry3DScene.apply_command_json` and viewport
-        extensions (`SET_CAMERA_DIM`, `SET_NEON_STRINGS`).
+        Execute an atomic command dict against the CPU-side 3D scene Data Model,
+        mark `dirty = True`, and schedule `self._surface.update()` on the Main UI Thread.
+        Never allocates or touches OpenGL resources outside `initializeGL()`/`paintGL()`.
         """
+        if not isinstance(cmd_dict, dict):
+            return {"ok": False, "action": "", "message_vi": "Lệnh không hợp lệ."}
         action = str(cmd_dict.get("action", "")).strip().upper()
-        params = cmd_dict.get("params") or {}
+        params = dict(cmd_dict.get("params") or {}) if isinstance(cmd_dict.get("params"), dict) else {}
+
+        if not self._is_gui_thread():
+            self._marshaled_command.emit({"action": action, "params": params})
+            return {"ok": True, "queued_to_main_thread": True, "action": action, "message_vi": ""}
 
         if action == "SET_CAMERA_DIM":
             enabled = bool(params.get("enabled", True))
@@ -1526,16 +1605,24 @@ class AR3DGeometryViewport(QWidget):
         }
 
         result: Dict[str, Any] = {"ok": False, "action": action, "message_vi": ""}
-        if hasattr(self._scene, "apply_command_json"):
-            raw = self._scene.apply_command_json(json.dumps(dispatch_cmd, ensure_ascii=False))
-            result = json.loads(raw) if isinstance(raw, str) else dict(raw)
+        with self._scene_lock:
+            if hasattr(self._scene, "apply_command_json"):
+                try:
+                    raw = self._scene.apply_command_json(json.dumps(dispatch_cmd, ensure_ascii=False))
+                    result = json.loads(raw) if isinstance(raw, str) else dict(raw)
+                except Exception as exc:
+                    _LOGGER.warning("Scene apply_command_json isolated error (%s): %s", action, exc)
+                    result = {"ok": False, "action": action, "message_vi": str(exc)}
 
-        # Graceful method-level fallback for action-name aliases on native Rust scene
-        if not result.get("ok", False):
-            result = self._fallback_direct_scene_dispatch(action, params, result)
+            # Graceful method-level fallback for action-name aliases on native Rust scene
+            if not result.get("ok", False):
+                try:
+                    result = self._fallback_direct_scene_dispatch(action, params, result)
+                except Exception as exc:
+                    _LOGGER.warning("Scene direct fallback isolated error (%s): %s", action, exc)
+                    result = {"ok": False, "action": action, "message_vi": str(exc)}
 
-        self._scene_revision += 1
-        self._surface.update()
+        self._mark_dirty_and_schedule_update(bump_scene=True)
         if self.isSignalConnected(self._scene_updated_signal):
             self.scene_updated.emit(self.get_scene_state())
         return result
@@ -1584,19 +1671,21 @@ class AR3DGeometryViewport(QWidget):
         vw = float(width if width is not None else max(320, self.width()))
         vh = float(height if height is not None else max(240, self.height()))
         dpi = float(dpi_scale if dpi_scale is not None else self.devicePixelRatioF())
-        cache_key = (self._scene_revision, vw, vh, dpi)
-        if self._snapshot_cache_key == cache_key and self._last_snapshot:
-            return self._last_snapshot
+        with self._scene_lock:
+            cache_key = (self._scene_revision, vw, vh, dpi)
+            if self._snapshot_cache_key == cache_key and self._last_snapshot:
+                return self._last_snapshot
 
-        if hasattr(self._scene, "build_render_snapshot_dict"):
-            snapshot = self._scene.build_render_snapshot_dict(vw, vh, dpi)
-        else:
-            raw = self._scene.build_render_snapshot(vw, vh, dpi)
-            snapshot = json.loads(raw) if isinstance(raw, str) else dict(raw)
+            if hasattr(self._scene, "build_render_snapshot_dict"):
+                snapshot = self._scene.build_render_snapshot_dict(vw, vh, dpi)
+            else:
+                raw = self._scene.build_render_snapshot(vw, vh, dpi)
+                snapshot = json.loads(raw) if isinstance(raw, str) else dict(raw)
 
-        self._last_snapshot = snapshot
-        self._snapshot_cache_key = cache_key
-        return snapshot
+            self._last_snapshot = snapshot
+            self._snapshot_cache_key = cache_key
+            self._dirty = False
+            return snapshot
 
     def get_scene_state(self) -> Dict[str, Any]:
         snap = self.build_snapshot_dict()
@@ -1707,7 +1796,7 @@ class AR3DGeometryViewport(QWidget):
         # 3. Draw Cutting Planes (P) / (MCD) translucent glass quads
         planes = snapshot.get("planes") or []
         for plane in planes:
-            quad = plane.get("quad2d") or []
+            quad = [p for p in (plane.get("quad2d") or []) if _is_finite_pt2(p)]
             if len(quad) >= 3:
                 poly = QPolygonF([QPointF(float(p[0]), float(p[1])) for p in quad])
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
@@ -1725,7 +1814,7 @@ class AR3DGeometryViewport(QWidget):
         # 4. Draw Cross-Section Polygons with vivid color + crisp glowing outline
         cross_sections = snapshot.get("cross_sections") or []
         for cs in cross_sections:
-            pts = cs.get("points2d") or []
+            pts = [p for p in (cs.get("points2d") or []) if _is_finite_pt2(p)]
             if len(pts) >= 3:
                 r, g, b, a = _normalize_rgba_tuple(cs.get("color_rgba") or (250, 204, 21, 142))
                 poly = QPolygonF([QPointF(float(p[0]), float(p[1])) for p in pts])
@@ -1736,8 +1825,14 @@ class AR3DGeometryViewport(QWidget):
         # 5. Draw Sphere wireframe & exact plane-sphere intersection circles
         sphere = snapshot.get("sphere")
         if isinstance(sphere, dict):
-            center2d = sphere.get("center2d") or [view_w * 0.5, view_h * 0.5]
-            radius_px = float(sphere.get("radius_px", 90.0))
+            raw_c2d = sphere.get("center2d")
+            center2d = raw_c2d if _is_finite_pt2(raw_c2d) else [view_w * 0.5, view_h * 0.5]
+            raw_rad = sphere.get("radius_px")
+            try:
+                radius_px = float(raw_rad) if raw_rad is not None and math.isfinite(float(raw_rad)) else 90.0
+            except (TypeError, ValueError):
+                radius_px = 90.0
+            radius_px = max(2.0, min(max(view_w, view_h) * 4.0, radius_px))
             sc_pt = QPointF(float(center2d[0]), float(center2d[1]))
 
             s_grad = QRadialGradient(
@@ -1754,8 +1849,9 @@ class AR3DGeometryViewport(QWidget):
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(self._pen_sphere_wire)
             for ring in sphere.get("wireframe_rings2d") or []:
-                if len(ring) >= 3:
-                    ring_poly = QPolygonF([QPointF(float(p[0]), float(p[1])) for p in ring])
+                valid_ring = [p for p in ring if _is_finite_pt2(p)]
+                if len(valid_ring) >= 3:
+                    ring_poly = QPolygonF([QPointF(float(p[0]), float(p[1])) for p in valid_ring])
                     painter.drawPolygon(ring_poly)
 
             sec_r, sec_g, sec_b, sec_a = _normalize_rgba_tuple(
@@ -1764,8 +1860,9 @@ class AR3DGeometryViewport(QWidget):
             painter.setBrush(QColor(sec_r, sec_g, sec_b, max(70, min(160, sec_a))))
             painter.setPen(QPen(QColor(sec_r, sec_g, sec_b, 250), 2.8))
             for circ in sphere.get("circle_intersections2d") or []:
-                if len(circ) >= 3:
-                    circ_poly = QPolygonF([QPointF(float(p[0]), float(p[1])) for p in circ])
+                valid_circ = [p for p in circ if _is_finite_pt2(p)]
+                if len(valid_circ) >= 3:
+                    circ_poly = QPolygonF([QPointF(float(p[0]), float(p[1])) for p in valid_circ])
                     painter.drawPolygon(circ_poly)
 
         # 6. Draw Textbook Edges via batched QLineF: Dashed hidden first, Solid visible on top
@@ -1776,7 +1873,7 @@ class AR3DGeometryViewport(QWidget):
         for edge in snapshot.get("edges") or []:
             p1 = edge.get("p1_2d")
             p2 = edge.get("p2_2d")
-            if not p1 or not p2:
+            if not _is_finite_pt2(p1) or not _is_finite_pt2(p2):
                 continue
             line = QLineF(float(p1[0]), float(p1[1]), float(p2[0]), float(p2[1]))
             visible = bool(edge.get("visible", True))
@@ -1812,7 +1909,7 @@ class AR3DGeometryViewport(QWidget):
         dashed_count = len(hidden_lines)
 
         # 7. Vertices & Cached Haloed Billboard Labels
-        vertices = snapshot.get("vertices") or []
+        vertices = [v for v in (snapshot.get("vertices") or []) if isinstance(v, dict) and _is_finite_pt2(v.get("screen2d"))]
         if vertices:
             cx_avg = sum(float(v["screen2d"][0]) for v in vertices) / len(vertices)
             cy_avg = sum(float(v["screen2d"][1]) for v in vertices) / len(vertices)

@@ -31,17 +31,20 @@ from typing import Callable, List, Optional, Sequence, Tuple
 import numpy as np
 
 try:
-    from cv_engine.app_paths import get_app_logger, get_user_models_dir, resource_path
+    from cv_engine.app_paths import get_app_logger, get_model_search_dirs, get_user_models_dir, resource_path
 
     _LOGGER = get_app_logger("voice.vad_asr")
 except Exception:
     _LOGGER = logging.getLogger("airteach.voice.vad_asr")
 
     def get_user_models_dir() -> Path:
-        return Path.home() / "AppData" / "Roaming" / "AirTeachAI" / "models"
+        return Path.home() / "AppData" / "Local" / "AirTeachAI" / "models"
 
     def resource_path(relative_path: str | Path) -> Path:
         return Path(relative_path)
+
+    def get_model_search_dirs() -> List[Path]:
+        return [get_user_models_dir(), resource_path("models")]
 
 
 try:
@@ -171,7 +174,7 @@ def _locate_silero_vad_model(explicit_path: Optional[Path] = None) -> Optional[P
         if p.is_dir():
             candidates.extend([p / "silero_vad.onnx", p / "silero_vad.int8.onnx"])
 
-    for base in (get_user_models_dir(), resource_path("models")):
+    for base in get_model_search_dirs():
         if base and base.exists():
             candidates.extend(
                 [
@@ -195,8 +198,9 @@ def _locate_vietnamese_asr_dir(explicit_dir: Optional[Path] = None) -> Optional[
     roots: List[Path] = []
     if explicit_dir is not None:
         roots.append(Path(explicit_dir))
-    roots.append(get_user_models_dir())
-    roots.append(resource_path("models"))
+    for cand_dir in get_model_search_dirs():
+        if cand_dir not in roots:
+            roots.append(cand_dir)
 
     for root in roots:
         if not root or not root.exists():
@@ -404,15 +408,27 @@ class OfflineVietnameseAsr:
         sample_rate: int = 16000,
         model_dir: Optional[Path] = None,
         num_threads: int = 2,
+        defer_load: bool = False,
     ) -> None:
         self.sample_rate = int(sample_rate)
         self.num_threads = max(1, int(num_threads))
+        self._explicit_model_dir = model_dir
+        self._load_lock = threading.RLock()
+        self._load_attempted: bool = False
         self._online_recognizer = None
         self._offline_recognizer = None
         self._backend: str = "model-not-installed"
         self._model_dir: Optional[Path] = None
 
-        self._load_model(model_dir)
+        if not defer_load:
+            self.ensure_loaded()
+
+    def ensure_loaded(self) -> bool:
+        with self._load_lock:
+            if not self._load_attempted:
+                self._load_attempted = True
+                self._load_model(self._explicit_model_dir)
+            return self._online_recognizer is not None or self._offline_recognizer is not None
 
     def _load_model(self, explicit_dir: Optional[Path]) -> None:
         if not HAS_SHERPA_ONNX or sherpa_onnx is None:
@@ -460,10 +476,11 @@ class OfflineVietnameseAsr:
 
     @property
     def is_model_ready(self) -> bool:
-        return self._online_recognizer is not None or self._offline_recognizer is not None
+        return self.ensure_loaded()
 
     @property
     def backend(self) -> str:
+        self.ensure_loaded()
         return self._backend
 
     def transcribe(self, pcm_f32: np.ndarray, *, sample_rate: Optional[int] = None) -> AsrTranscriptionResult:
@@ -547,6 +564,7 @@ class ClassroomVadAsrEngine:
         on_transcript: Optional[Callable[[AsrTranscriptionResult], None]] = None,
         on_device_notice: Optional[Callable[[str], None]] = None,
         enable_chime: bool = True,
+        defer_asr_load: bool = False,
     ) -> None:
         self.sample_rate = int(sample_rate)
         self.chunk_samples = max(256, int(chunk_samples))
@@ -557,7 +575,11 @@ class ClassroomVadAsrEngine:
         self.enable_chime = bool(enable_chime)
 
         self.vad = ClassroomSileroVad(sample_rate=self.sample_rate, model_path=vad_model_path)
-        self.asr = OfflineVietnameseAsr(sample_rate=self.sample_rate, model_dir=asr_model_dir)
+        self.asr = OfflineVietnameseAsr(
+            sample_rate=self.sample_rate,
+            model_dir=asr_model_dir,
+            defer_load=defer_asr_load,
+        )
 
         self._on_audio_chunk = on_audio_chunk
         self._on_transcript = on_transcript
@@ -768,6 +790,10 @@ class ClassroomVadAsrEngine:
 
     def _capture_loop(self) -> None:
         """Background resilient `sounddevice.InputStream` loop with hot-swap auto-reconnect."""
+        try:
+            self.asr.ensure_loaded()
+        except Exception as warm_exc:
+            _LOGGER.warning("Background ASR warmup warning: %s", warm_exc)
         while not self._stop_event.is_set():
             if not self._has_input_microphone():
                 self.handle_audio_device_error(RuntimeError("No active audio input device detected"))

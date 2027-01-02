@@ -206,7 +206,7 @@ class PoseTorsoEstimator:
             from cv_engine.app_paths import ensure_concurrent_futures_eager
 
             ensure_concurrent_futures_eager()
-            base_opts = mp.tasks.BaseOptions(model_asset_path=str(chosen))
+            base_opts = mp.tasks.BaseOptions(model_asset_buffer=chosen.read_bytes())
             opts = mp.tasks.vision.PoseLandmarkerOptions(
                 base_options=base_opts,
                 running_mode=mp.tasks.vision.RunningMode.IMAGE,

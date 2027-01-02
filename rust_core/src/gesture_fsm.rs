@@ -1,3 +1,4 @@
+use crate::ffi_guard::catch_ffi_panic;
 use crate::filters::{
     map_workspace_with_sensitivity_core, RustDualProfileOneEuro2D, RustKalmanVelocityPredictor2D,
     RustOneEuroFilter1D, RustOneEuroFilter3D,
@@ -31,8 +32,15 @@ const PINKY_TIP: usize = 20;
 
 #[inline]
 pub fn pt3(lm: &[Vec<f64>], idx: usize) -> (f64, f64, f64) {
-    let p = &lm[idx];
-    (p[0], p[1], if p.len() > 2 { p[2] } else { 0.0 })
+    let clean = |v: f64, fallback: f64| if v.is_finite() { v } else { fallback };
+    if let Some(p) = lm.get(idx) {
+        let x = p.first().copied().map(|v| clean(v, 0.5)).unwrap_or(0.5);
+        let y = p.get(1).copied().map(|v| clean(v, 0.5)).unwrap_or(0.5);
+        let z = p.get(2).copied().map(|v| clean(v, 0.0)).unwrap_or(0.0);
+        (x, y, z)
+    } else {
+        (0.5, 0.5, 0.0)
+    }
 }
 
 #[inline]
@@ -252,8 +260,10 @@ pub fn select_primary_teacher_hand_core(
 pub fn select_primary_teacher_hand_rs(
     hands: Vec<(f64, f64, f64, f64, f64)>,
     zone: (f64, f64, f64, f64),
-) -> Option<usize> {
-    select_primary_teacher_hand_core(&hands, zone)
+) -> PyResult<Option<usize>> {
+    catch_ffi_panic("select_primary_teacher_hand_rs", || {
+        Ok(select_primary_teacher_hand_core(&hands, zone))
+    })
 }
 
 #[pyfunction]
@@ -269,6 +279,33 @@ pub fn select_primary_teacher_hand_rs(
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn classify_hand_3d_rs<'py>(
+    py: Python<'py>,
+    lm: Vec<Vec<f64>>,
+    prev_fingers: Option<Vec<bool>>,
+    was_pinched: bool,
+    pinch_enter_ratio: f64,
+    pinch_exit_ratio: f64,
+    handedness: &str,
+    palm_facing_min_z: f64,
+    apply_margin: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    catch_ffi_panic("classify_hand_3d_rs", || {
+        classify_hand_3d_inner(
+            py,
+            lm,
+            prev_fingers,
+            was_pinched,
+            pinch_enter_ratio,
+            pinch_exit_ratio,
+            handedness,
+            palm_facing_min_z,
+            apply_margin,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_hand_3d_inner<'py>(
     py: Python<'py>,
     lm: Vec<Vec<f64>>,
     prev_fingers: Option<Vec<bool>>,
@@ -881,9 +918,18 @@ impl RustGestureStateMachine {
                     false,
                 )?;
 
-                let mut raw_gesture: String = cls.get_item("gesture")?.unwrap().extract()?;
-                let mut pose_tag: String = cls.get_item("pose_tag")?.unwrap().extract()?;
-                let orig_cursor: (f64, f64) = cls.get_item("raw_cursor_norm")?.unwrap().extract()?;
+                let mut raw_gesture: String = match cls.get_item("gesture")? {
+                    Some(v) => v.extract().unwrap_or_else(|_| "IDLE".to_string()),
+                    None => "IDLE".to_string(),
+                };
+                let mut pose_tag: String = match cls.get_item("pose_tag")? {
+                    Some(v) => v.extract().unwrap_or_else(|_| "IDLE".to_string()),
+                    None => "IDLE".to_string(),
+                };
+                let orig_cursor: (f64, f64) = match cls.get_item("raw_cursor_norm")? {
+                    Some(v) => v.extract().unwrap_or((0.5, 0.5)),
+                    None => (0.5, 0.5),
+                };
                 let raw_cursor = if self.use_workspace_margin
                     || (self.sensitivity - 1.0).abs() > 1e-4
                 {
@@ -910,7 +956,10 @@ impl RustGestureStateMachine {
                     orig_cursor
                 };
 
-                let fingers: Vec<bool> = cls.get_item("fingers")?.unwrap().extract()?;
+                let fingers: Vec<bool> = match cls.get_item("fingers")? {
+                    Some(v) => v.extract().unwrap_or_default(),
+                    None => Vec::new(),
+                };
                 if fingers.len() == 5 {
                     self.prev_fingers = [fingers[0], fingers[1], fingers[2], fingers[3], fingers[4]];
                 }
@@ -1199,20 +1248,26 @@ impl RustDrawingStrokeFsm {
     }
 
     fn trim_and_take(&mut self) -> Vec<(f64, f64)> {
-        if self.buffer.is_empty() {
-            return Vec::new();
-        }
-        let t_end = self.buffer.last().unwrap().2;
+        let t_end = match self.buffer.last() {
+            Some(last) => last.2,
+            None => return Vec::new(),
+        };
         let cutoff = t_end - self.tail_trim_ms;
         let mut trimmed = std::mem::take(&mut self.buffer);
         let mut removed_real = 0usize;
-        while !trimmed.is_empty() && trimmed.last().unwrap().2 > cutoff {
+        while let Some(&last_pt) = trimmed.last() {
+            if last_pt.2 <= cutoff {
+                break;
+            }
             if removed_real >= 6 && trimmed.len() >= 2 {
                 break;
             }
-            let popped = trimmed.pop().unwrap();
-            if !popped.3 {
-                removed_real += 1;
+            if let Some(popped) = trimmed.pop() {
+                if !popped.3 {
+                    removed_real += 1;
+                }
+            } else {
+                break;
             }
         }
         if trimmed.len() < 2 {
@@ -1289,7 +1344,27 @@ impl RustDrawingStrokeFsm {
                 }
             }
 
-            let pt = cursor_xy.unwrap();
+            let pt = match cursor_xy {
+                Some(p) if p.0.is_finite() && p.1.is_finite() => p,
+                _ => {
+                    self.drawing = false;
+                    self.in_grace = false;
+                    let committed = self.trim_and_take();
+                    return StrokeFsmStepOutput {
+                        hud_mode: "HOVER".to_string(),
+                        action: if committed.len() >= 2 {
+                            "COMMIT_STROKE".to_string()
+                        } else {
+                            "CANCEL_STROKE".to_string()
+                        },
+                        cursor_xy: None,
+                        committed_points: committed,
+                        active_points: Vec::new(),
+                        in_grace_period: false,
+                        gap_bridged: false,
+                    };
+                }
+            };
             self.last_drawing_ms = t_ms;
             let was_in_grace = self.in_grace;
             self.in_grace = false;
@@ -1382,40 +1457,43 @@ impl RustDrawingStrokeFsm {
         // Pinch hysteresis entry check (`pinch_ratio < pinch_enter` held >= pinch_enter_frames and >= hysteresis_ms)
         let pinch_intent = pinch_ratio.map(|pr| pr < self.pinch_enter).unwrap_or(false)
             && !matches!(pose_up.as_str(), "OPEN_PALM" | "FIST" | "THREE_FINGERS");
-        if hand_present && cursor_xy.is_some() && pinch_intent {
-            if self.pinch_streak == 0 {
-                self.pinch_since_ms = Some(t_ms);
-            }
-            self.pinch_streak += 1;
-            let held_ms = t_ms - self.pinch_since_ms.unwrap_or(t_ms);
-            if self.pinch_streak >= self.pinch_enter_frames && held_ms >= self.hysteresis_ms {
-                self.pinch_streak = 0;
-                self.pinch_since_ms = None;
-                self.drawing = true;
-                self.in_grace = false;
-                self.last_drawing_ms = t_ms;
-                self.buffer.clear();
-                let pt = cursor_xy.unwrap();
-                self.buffer.push((pt.0, pt.1, t_ms, false));
+        if hand_present && pinch_intent {
+            if let Some(pt) = cursor_xy.filter(|p| p.0.is_finite() && p.1.is_finite()) {
+                if self.pinch_streak == 0 {
+                    self.pinch_since_ms = Some(t_ms);
+                }
+                self.pinch_streak += 1;
+                let held_ms = t_ms - self.pinch_since_ms.unwrap_or(t_ms);
+                if self.pinch_streak >= self.pinch_enter_frames && held_ms >= self.hysteresis_ms {
+                    self.pinch_streak = 0;
+                    self.pinch_since_ms = None;
+                    self.drawing = true;
+                    self.in_grace = false;
+                    self.last_drawing_ms = t_ms;
+                    self.buffer.clear();
+                    self.buffer.push((pt.0, pt.1, t_ms, false));
+                    return StrokeFsmStepOutput {
+                        hud_mode: "DRAWING".to_string(),
+                        action: "BEGIN_STROKE".to_string(),
+                        cursor_xy: Some(pt),
+                        committed_points: Vec::new(),
+                        active_points: vec![pt],
+                        in_grace_period: false,
+                        gap_bridged: false,
+                    };
+                }
                 return StrokeFsmStepOutput {
-                    hud_mode: "DRAWING".to_string(),
-                    action: "BEGIN_STROKE".to_string(),
+                    hud_mode: "HOVER".to_string(),
+                    action: "NONE".to_string(),
                     cursor_xy: Some(pt),
                     committed_points: Vec::new(),
-                    active_points: vec![pt],
+                    active_points: Vec::new(),
                     in_grace_period: false,
                     gap_bridged: false,
                 };
             }
-            return StrokeFsmStepOutput {
-                hud_mode: "HOVER".to_string(),
-                action: "NONE".to_string(),
-                cursor_xy,
-                committed_points: Vec::new(),
-                active_points: Vec::new(),
-                in_grace_period: false,
-                gap_bridged: false,
-            };
+            self.pinch_streak = 0;
+            self.pinch_since_ms = None;
         } else {
             self.pinch_streak = 0;
             self.pinch_since_ms = None;
@@ -1486,16 +1564,18 @@ impl RustDrawingStrokeFsm {
         pinch_ratio: Option<f64>,
         pose_tag: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let res = self.step_inner(t_ms, hand_present, cursor_xy, pinch_ratio, pose_tag);
-        let d = PyDict::new(py);
-        d.set_item("hud_mode", res.hud_mode)?;
-        d.set_item("action", res.action)?;
-        d.set_item("cursor_xy", res.cursor_xy)?;
-        d.set_item("committed_points", res.committed_points)?;
-        d.set_item("active_points", res.active_points)?;
-        d.set_item("in_grace_period", res.in_grace_period)?;
-        d.set_item("gap_bridged", res.gap_bridged)?;
-        Ok(d)
+        catch_ffi_panic("RustDrawingStrokeFsm::step", || {
+            let res = self.step_inner(t_ms, hand_present, cursor_xy, pinch_ratio, pose_tag);
+            let d = PyDict::new(py);
+            d.set_item("hud_mode", res.hud_mode)?;
+            d.set_item("action", res.action)?;
+            d.set_item("cursor_xy", res.cursor_xy)?;
+            d.set_item("committed_points", res.committed_points)?;
+            d.set_item("active_points", res.active_points)?;
+            d.set_item("in_grace_period", res.in_grace_period)?;
+            d.set_item("gap_bridged", res.gap_bridged)?;
+            Ok(d)
+        })
     }
 }
 
@@ -2027,11 +2107,13 @@ pub fn compute_3d_hand_interaction_rs(
     right_lm: Option<Vec<Vec<f64>>>,
     prev_state_json: &str,
     dt_sec: f64,
-) -> String {
-    compute_3d_hand_interaction_core(
-        left_lm.as_deref(),
-        right_lm.as_deref(),
-        prev_state_json,
-        dt_sec,
-    )
+) -> PyResult<String> {
+    catch_ffi_panic("compute_3d_hand_interaction_rs", || {
+        Ok(compute_3d_hand_interaction_core(
+            left_lm.as_deref(),
+            right_lm.as_deref(),
+            prev_state_json,
+            dt_sec,
+        ))
+    })
 }

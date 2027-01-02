@@ -1,3 +1,4 @@
+use crate::ffi_guard::catch_ffi_panic;
 use glam::{Mat4, Quat, Vec3, Vec4};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -61,29 +62,46 @@ struct CuttingPlane {
 
 impl CuttingPlane {
     fn from_normal_and_center(name: String, normal: Vec3, center: Vec3, half_extent: f32) -> Self {
-        let n = if normal.length_squared() > 1e-8 {
+        let n = if normal.is_finite() && normal.length_squared() >= 1e-9 {
             normal.normalize()
         } else {
             Vec3::Y
         };
-        let d = -n.dot(center);
+        let safe_center = if center.is_finite() { center } else { Vec3::ZERO };
+        let safe_extent = if half_extent.is_finite() && half_extent > 0.1 {
+            half_extent.clamp(0.25, 10.0)
+        } else {
+            2.15
+        };
+        let d = -n.dot(safe_center);
         Self {
             name,
             normal: n,
-            center,
-            d,
-            half_extent,
+            center: safe_center,
+            d: if d.is_finite() { d } else { 0.0 },
+            half_extent: safe_extent,
         }
     }
 
     fn basis(&self) -> (Vec3, Vec3) {
-        let ref_v = if self.normal.y.abs() < 0.9 {
+        let n = if self.normal.is_finite() && self.normal.length_squared() >= 1e-9 {
+            self.normal.normalize()
+        } else {
             Vec3::Y
+        };
+        let ref_v = if n.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+        let u_raw = ref_v.cross(n);
+        let u = if u_raw.is_finite() && u_raw.length_squared() >= 1e-9 {
+            u_raw.normalize()
         } else {
             Vec3::X
         };
-        let u = ref_v.cross(self.normal).normalize();
-        let v = self.normal.cross(u).normalize();
+        let v_raw = n.cross(u);
+        let v = if v_raw.is_finite() && v_raw.length_squared() >= 1e-9 {
+            v_raw.normalize()
+        } else {
+            Vec3::Z
+        };
         (u, v)
     }
 }
@@ -299,19 +317,28 @@ fn build_faces_and_edges(
 
     let mut faces: Vec<Face3D> = Vec::with_capacity(raw_faces.len());
     for rf in raw_faces {
-        if rf.len() < 3 {
+        if rf.len() < 3 || rf.iter().any(|&idx| idx >= vertices.len()) {
             continue;
         }
         let mut fc = Vec3::ZERO;
         for &idx in rf {
-            fc += vertices[idx].pos;
+            if let Some(vtx) = vertices.get(idx) {
+                fc += vtx.pos;
+            }
         }
         fc /= rf.len() as f32;
-        let v0 = vertices[rf[0]].pos;
-        let v1 = vertices[rf[1]].pos;
-        let v2 = vertices[rf[2]].pos;
+        let (Some(vt0), Some(vt1), Some(vt2)) = (
+            vertices.get(rf[0]),
+            vertices.get(rf[1]),
+            vertices.get(rf[2]),
+        ) else {
+            continue;
+        };
+        let v0 = vt0.pos;
+        let v1 = vt1.pos;
+        let v2 = vt2.pos;
         let mut n = (v1 - v0).cross(v2 - v0);
-        if n.length_squared() < 1e-8 {
+        if !n.is_finite() || n.length_squared() < 1e-9 {
             continue;
         }
         n = n.normalize();
@@ -376,8 +403,17 @@ fn ray_occluded_by_face(
     let hit = origin + dir * t;
     let m = face.vertex_indices.len();
     for i in 0..m {
-        let a = vertices[face.vertex_indices[i]].pos;
-        let b = vertices[face.vertex_indices[(i + 1) % m]].pos;
+        let (Some(&ai), Some(&bi)) = (
+            face.vertex_indices.get(i),
+            face.vertex_indices.get((i + 1) % m),
+        ) else {
+            return false;
+        };
+        let (Some(va), Some(vb)) = (vertices.get(ai), vertices.get(bi)) else {
+            return false;
+        };
+        let a = va.pos;
+        let b = vb.pos;
         let edge = b - a;
         let to_hit = hit - a;
         // Outward face normal matches CCW winding
@@ -441,24 +477,28 @@ impl RustGeometry3DScene {
     }
 
     fn find_vertex_pos(&self, name: &str) -> Option<Vec3> {
-        self.find_vertex_idx(name).map(|i| self.vertices[i].pos)
+        self.find_vertex_idx(name)
+            .and_then(|i| self.vertices.get(i).map(|v| v.pos))
     }
 
     fn upsert_special_vertex(&mut self, name: &str, pos: Vec3) -> (f32, f32, f32) {
+        let safe_pos = if pos.is_finite() { pos } else { Vec3::ZERO };
         let label = normalize_label(name);
         if let Some(idx) = self.find_vertex_idx(&label) {
-            self.vertices[idx].pos = pos;
-            self.vertices[idx].is_special = true;
-            self.vertices[idx].visible_label = true;
+            if let Some(vtx) = self.vertices.get_mut(idx) {
+                vtx.pos = safe_pos;
+                vtx.is_special = true;
+                vtx.visible_label = true;
+            }
         } else {
             self.vertices.push(Vertex3D {
                 label,
-                pos,
+                pos: safe_pos,
                 is_special: true,
                 visible_label: true,
             });
         }
-        (pos.x, pos.y, pos.z)
+        (safe_pos.x, safe_pos.y, safe_pos.z)
     }
 
     pub fn set_solid_inner(&mut self, kind: &str) -> Result<String, String> {
@@ -1001,8 +1041,14 @@ impl RustGeometry3DScene {
             0.0
         };
         let rot = Quat::from_rotation_x(p_rad) * Quat::from_rotation_z(r_rad);
-        plane.normal = (rot * plane.normal).normalize();
-        plane.d = -plane.normal.dot(plane.center);
+        let rotated = rot * plane.normal;
+        plane.normal = if rotated.is_finite() && rotated.length_squared() >= 1e-9 {
+            rotated.normalize()
+        } else {
+            Vec3::Y
+        };
+        let d = -plane.normal.dot(plane.center);
+        plane.d = if d.is_finite() { d } else { 0.0 };
         true
     }
 
@@ -1089,13 +1135,30 @@ impl RustGeometry3DScene {
 
     #[inline]
     fn project_point(vp: Mat4, cam_pos: Vec3, p: Vec3, view_w: f32, view_h: f32) -> ([f32; 2], f32) {
-        let clip = vp * Vec4::new(p.x, p.y, p.z, 1.0);
-        let inv_w = 1.0 / clip.w.abs().max(1e-4);
+        let safe_p = if p.is_finite() { p } else { Vec3::ZERO };
+        let clip = vp * Vec4::new(safe_p.x, safe_p.y, safe_p.z, 1.0);
+        let w_denom = if clip.w.is_finite() && clip.w.abs() >= 1e-4 {
+            clip.w.abs()
+        } else {
+            1e-4
+        };
+        let inv_w = 1.0 / w_denom;
         let ndc_x = clip.x * inv_w;
         let ndc_y = clip.y * inv_w;
-        let sx = (ndc_x * 0.5 + 0.5) * view_w;
-        let sy = (0.5 - ndc_y * 0.5) * view_h;
-        let depth = (cam_pos - p).length();
+        let raw_sx = (ndc_x * 0.5 + 0.5) * view_w;
+        let raw_sy = (0.5 - ndc_y * 0.5) * view_h;
+        let sx = if raw_sx.is_finite() {
+            raw_sx.clamp(-view_w * 4.0, view_w * 5.0)
+        } else {
+            view_w * 0.5
+        };
+        let sy = if raw_sy.is_finite() {
+            raw_sy.clamp(-view_h * 4.0, view_h * 5.0)
+        } else {
+            view_h * 0.5
+        };
+        let raw_depth = (cam_pos - safe_p).length();
+        let depth = if raw_depth.is_finite() { raw_depth } else { 6.2 };
         ([sx, sy], depth)
     }
 
@@ -1104,7 +1167,7 @@ impl RustGeometry3DScene {
         let eps = 1e-5_f32;
 
         let mut push_unique = |cand: Vec3| {
-            if !pts.iter().any(|p| (*p - cand).length() < 1e-4) {
+            if cand.is_finite() && !pts.iter().any(|p| (*p - cand).length() < 1e-4) {
                 pts.push(cand);
             }
         };
@@ -1112,6 +1175,9 @@ impl RustGeometry3DScene {
         let mut intersect_seg = |a: Vec3, b: Vec3| {
             let da = plane.normal.dot(a) + plane.d;
             let db = plane.normal.dot(b) + plane.d;
+            if !da.is_finite() || !db.is_finite() {
+                return;
+            }
             if da.abs() <= eps {
                 push_unique(a);
             }
@@ -1119,9 +1185,12 @@ impl RustGeometry3DScene {
                 push_unique(b);
             }
             if (da > eps && db < -eps) || (da < -eps && db > eps) {
-                let t = da / (da - db);
-                let hit = a + (b - a) * t;
-                push_unique(hit);
+                let denom = da - db;
+                if denom.abs() >= 1e-9 {
+                    let t = da / denom;
+                    let hit = a + (b - a) * t;
+                    push_unique(hit);
+                }
             }
         };
 
@@ -1134,7 +1203,10 @@ impl RustGeometry3DScene {
                 if e.kind != "solid_edge" {
                     continue;
                 }
-                intersect_seg(self.vertices[e.a_idx].pos, self.vertices[e.b_idx].pos);
+                if let (Some(va), Some(vb)) = (self.vertices.get(e.a_idx), self.vertices.get(e.b_idx))
+                {
+                    intersect_seg(va.pos, vb.pos);
+                }
             }
         }
 
@@ -1222,18 +1294,28 @@ impl RustGeometry3DScene {
         // 3. Solid edges with true hidden-line determination
         let mut snap_edges: Vec<SnapshotEdge> = Vec::with_capacity(self.edges.len() + 64);
         for e in &self.edges {
+            let (Some(va), Some(vb), Some(&p1), Some(&p2)) = (
+                self.vertices.get(e.a_idx),
+                self.vertices.get(e.b_idx),
+                projected_v.get(e.a_idx),
+                projected_v.get(e.b_idx),
+            ) else {
+                continue;
+            };
             let visible = if let Some(forced) = e.forced_visible {
                 forced
             } else if e.adj_faces.is_empty() {
                 true
             } else {
-                e.adj_faces.iter().any(|&fi| face_front[fi])
+                e.adj_faces
+                    .iter()
+                    .any(|&fi| face_front.get(fi).copied().unwrap_or(false))
             };
             snap_edges.push(SnapshotEdge {
-                a: self.vertices[e.a_idx].label.clone(),
-                b: self.vertices[e.b_idx].label.clone(),
-                p1_2d: projected_v[e.a_idx],
-                p2_2d: projected_v[e.b_idx],
+                a: va.label.clone(),
+                b: vb.label.clone(),
+                p1_2d: p1,
+                p2_2d: p2,
                 visible,
                 kind: e.kind.clone(),
             });
@@ -1243,12 +1325,17 @@ impl RustGeometry3DScene {
         if self.solid_kind == "CYLINDER" || self.solid_kind == "CONE" {
             let segs = 36usize;
             let cam_horiz = Vec3::new(cam_pos.x, 0.0, cam_pos.z);
-            let view_dir = if cam_horiz.length_squared() > 1e-6 {
+            let view_dir = if cam_horiz.is_finite() && cam_horiz.length_squared() >= 1e-9 {
                 cam_horiz.normalize()
             } else {
                 Vec3::Z
             };
-            let tangent = Vec3::Y.cross(view_dir).normalize();
+            let cross_tan = Vec3::Y.cross(view_dir);
+            let tangent = if cross_tan.is_finite() && cross_tan.length_squared() >= 1e-9 {
+                cross_tan.normalize()
+            } else {
+                Vec3::X
+            };
 
             if self.solid_kind == "CYLINDER" {
                 let r = 1.0_f32;
@@ -1364,7 +1451,8 @@ impl RustGeometry3DScene {
                     .iter()
                     .enumerate()
                     .any(|(fi, face)| {
-                        face_front[fi] && ray_occluded_by_face(cam_pos, mid3, &self.vertices, face)
+                        face_front.get(fi).copied().unwrap_or(false)
+                            && ray_occluded_by_face(cam_pos, mid3, &self.vertices, face)
                     });
                 let (p1_2d, _) = Self::project_point(vp, cam_pos, start3, vw, vh);
                 let (p2_2d, _) = Self::project_point(vp, cam_pos, end3, vw, vh);
@@ -1457,15 +1545,30 @@ impl RustGeometry3DScene {
         // 6. Sphere overlay projection (center, screen radius, 3D wireframe rings, intersections)
         let snap_sphere = self.sphere.as_ref().map(|sp| {
             let (center2d, _) = Self::project_point(vp, cam_pos, sp.center, vw, vh);
-            let to_cam = (cam_pos - sp.center).normalize_or_zero();
-            let right_dir = if to_cam.y.abs() < 0.95 {
-                Vec3::Y.cross(to_cam).normalize()
+            let raw_to_cam = cam_pos - sp.center;
+            let to_cam = if raw_to_cam.is_finite() && raw_to_cam.length_squared() >= 1e-9 {
+                raw_to_cam.normalize()
             } else {
-                Vec3::X.cross(to_cam).normalize()
+                Vec3::Z
+            };
+            let cross_r = if to_cam.y.abs() < 0.95 {
+                Vec3::Y.cross(to_cam)
+            } else {
+                Vec3::X.cross(to_cam)
+            };
+            let right_dir = if cross_r.is_finite() && cross_r.length_squared() >= 1e-9 {
+                cross_r.normalize()
+            } else {
+                Vec3::X
             };
             let (rim2d, _) =
                 Self::project_point(vp, cam_pos, sp.center + right_dir * sp.radius, vw, vh);
-            let radius_px = (rim2d[0] - center2d[0]).hypot(rim2d[1] - center2d[1]);
+            let raw_radius_px = (rim2d[0] - center2d[0]).hypot(rim2d[1] - center2d[1]);
+            let radius_px = if raw_radius_px.is_finite() && raw_radius_px >= 1.0 {
+                raw_radius_px
+            } else {
+                90.0
+            };
 
             let mut rings: Vec<Vec<[f32; 2]>> = Vec::with_capacity(4);
             // Equator (XZ) + 2 orthogonal meridians (XY, YZ) + 2 latitude rings
@@ -1606,11 +1709,11 @@ impl RustGeometry3DScene {
                 ) {
                     (a, b, c)
                 } else if let Some(arr) = params.get("points").and_then(|v| v.as_array()) {
-                    if arr.len() >= 3 {
+                    if let (Some(a0), Some(a1), Some(a2)) = (arr.first(), arr.get(1), arr.get(2)) {
                         (
-                            arr[0].as_str().unwrap_or("M").to_string(),
-                            arr[1].as_str().unwrap_or("C").to_string(),
-                            arr[2].as_str().unwrap_or("D").to_string(),
+                            a0.as_str().unwrap_or("M").to_string(),
+                            a1.as_str().unwrap_or("C").to_string(),
+                            a2.as_str().unwrap_or("D").to_string(),
                         )
                     } else {
                         ("M".to_string(), "C".to_string(), "D".to_string())
@@ -1828,34 +1931,52 @@ impl RustGeometry3DScene {
     }
 
     fn set_solid(&mut self, kind: &str) -> PyResult<String> {
-        self.set_solid_inner(kind).map_err(PyValueError::new_err)
+        catch_ffi_panic("RustGeometry3DScene::set_solid", || {
+            self.set_solid_inner(kind).map_err(PyValueError::new_err)
+        })
     }
 
-    fn cycle_solid(&mut self) -> String {
-        self.cycle_solid_inner()
+    fn cycle_solid(&mut self) -> PyResult<String> {
+        catch_ffi_panic("RustGeometry3DScene::cycle_solid", || {
+            Ok(self.cycle_solid_inner())
+        })
     }
 
     #[pyo3(signature = (radius = 1.15))]
-    fn add_sphere(&mut self, radius: f32) {
-        self.add_sphere_inner(radius);
+    fn add_sphere(&mut self, radius: f32) -> PyResult<()> {
+        catch_ffi_panic("RustGeometry3DScene::add_sphere", || {
+            self.add_sphere_inner(radius);
+            Ok(())
+        })
     }
 
-    fn remove_sphere(&mut self) {
-        self.remove_sphere_inner();
+    fn remove_sphere(&mut self) -> PyResult<()> {
+        catch_ffi_panic("RustGeometry3DScene::remove_sphere", || {
+            self.remove_sphere_inner();
+            Ok(())
+        })
     }
 
-    fn scale_sphere(&mut self, factor: f32) {
-        self.scale_sphere_inner(factor);
+    fn scale_sphere(&mut self, factor: f32) -> PyResult<()> {
+        catch_ffi_panic("RustGeometry3DScene::scale_sphere", || {
+            self.scale_sphere_inner(factor);
+            Ok(())
+        })
     }
 
     #[pyo3(signature = (dir, steps = 1))]
-    fn move_sphere(&mut self, dir: &str, steps: usize) {
-        self.move_sphere_inner(dir, steps);
+    fn move_sphere(&mut self, dir: &str, steps: usize) -> PyResult<()> {
+        catch_ffi_panic("RustGeometry3DScene::move_sphere", || {
+            self.move_sphere_inner(dir, steps);
+            Ok(())
+        })
     }
 
     fn add_midpoint(&mut self, name: &str, p1: &str, p2: &str) -> PyResult<(f32, f32, f32)> {
-        self.add_midpoint_inner(name, p1, p2)
-            .map_err(PyValueError::new_err)
+        catch_ffi_panic("RustGeometry3DScene::add_midpoint", || {
+            self.add_midpoint_inner(name, p1, p2)
+                .map_err(PyValueError::new_err)
+        })
     }
 
     fn add_ratio_point(
@@ -1865,8 +1986,10 @@ impl RustGeometry3DScene {
         p2: &str,
         ratio: f32,
     ) -> PyResult<(f32, f32, f32)> {
-        self.add_ratio_point_inner(name, p1, p2, ratio)
-            .map_err(PyValueError::new_err)
+        catch_ffi_panic("RustGeometry3DScene::add_ratio_point", || {
+            self.add_ratio_point_inner(name, p1, p2, ratio)
+                .map_err(PyValueError::new_err)
+        })
     }
 
     fn add_centroid(
@@ -1876,33 +1999,46 @@ impl RustGeometry3DScene {
         p2: &str,
         p3: &str,
     ) -> PyResult<(f32, f32, f32)> {
-        self.add_centroid_inner(name, p1, p2, p3)
-            .map_err(PyValueError::new_err)
+        catch_ffi_panic("RustGeometry3DScene::add_centroid", || {
+            self.add_centroid_inner(name, p1, p2, p3)
+                .map_err(PyValueError::new_err)
+        })
     }
 
     fn connect_segment(&mut self, p1: &str, p2: &str) -> PyResult<bool> {
-        self.connect_segment_inner(p1, p2)
-            .map_err(PyValueError::new_err)
+        catch_ffi_panic("RustGeometry3DScene::connect_segment", || {
+            self.connect_segment_inner(p1, p2)
+                .map_err(PyValueError::new_err)
+        })
     }
 
     fn add_infinite_line(&mut self, p1: &str, p2: &str) -> PyResult<bool> {
-        self.add_infinite_line_inner(p1, p2)
-            .map_err(PyValueError::new_err)
+        catch_ffi_panic("RustGeometry3DScene::add_infinite_line", || {
+            self.add_infinite_line_inner(p1, p2)
+                .map_err(PyValueError::new_err)
+        })
     }
 
     #[pyo3(signature = (p1, p2, factor = 1.75))]
     fn extend_edge(&mut self, p1: &str, p2: &str, factor: f32) -> PyResult<bool> {
-        self.extend_edge_inner(p1, p2, factor)
-            .map_err(PyValueError::new_err)
+        catch_ffi_panic("RustGeometry3DScene::extend_edge", || {
+            self.extend_edge_inner(p1, p2, factor)
+                .map_err(PyValueError::new_err)
+        })
     }
 
-    fn remove_element(&mut self, target: &str) -> bool {
-        self.remove_element_inner(target)
+    fn remove_element(&mut self, target: &str) -> PyResult<bool> {
+        catch_ffi_panic("RustGeometry3DScene::remove_element", || {
+            Ok(self.remove_element_inner(target))
+        })
     }
 
     #[pyo3(signature = (name = "P"))]
-    fn add_default_plane(&mut self, name: &str) {
-        self.add_default_plane_inner(name);
+    fn add_default_plane(&mut self, name: &str) -> PyResult<()> {
+        catch_ffi_panic("RustGeometry3DScene::add_default_plane", || {
+            self.add_default_plane_inner(name);
+            Ok(())
+        })
     }
 
     fn set_plane_from_points(
@@ -1912,49 +2048,78 @@ impl RustGeometry3DScene {
         p2: &str,
         p3: &str,
     ) -> PyResult<bool> {
-        self.set_plane_from_points_inner(name, p1, p2, p3)
-            .map_err(PyValueError::new_err)
+        catch_ffi_panic("RustGeometry3DScene::set_plane_from_points", || {
+            self.set_plane_from_points_inner(name, p1, p2, p3)
+                .map_err(PyValueError::new_err)
+        })
     }
 
-    fn remove_plane(&mut self, name: &str) -> bool {
-        self.remove_plane_inner(name)
+    fn remove_plane(&mut self, name: &str) -> PyResult<bool> {
+        catch_ffi_panic("RustGeometry3DScene::remove_plane", || {
+            Ok(self.remove_plane_inner(name))
+        })
     }
 
     #[pyo3(signature = (name, dir, step = 0.25))]
-    fn translate_plane(&mut self, name: &str, dir: &str, step: f32) -> bool {
-        self.translate_plane_inner(name, dir, step)
+    fn translate_plane(&mut self, name: &str, dir: &str, step: f32) -> PyResult<bool> {
+        catch_ffi_panic("RustGeometry3DScene::translate_plane", || {
+            Ok(self.translate_plane_inner(name, dir, step))
+        })
     }
 
-    fn tilt_plane(&mut self, name: &str, pitch_deg: f32, roll_deg: f32) -> bool {
-        self.tilt_plane_inner(name, pitch_deg, roll_deg)
+    fn tilt_plane(&mut self, name: &str, pitch_deg: f32, roll_deg: f32) -> PyResult<bool> {
+        catch_ffi_panic("RustGeometry3DScene::tilt_plane", || {
+            Ok(self.tilt_plane_inner(name, pitch_deg, roll_deg))
+        })
     }
 
-    fn set_cross_section_visible(&mut self, visible: bool) {
-        self.set_cross_section_visible_inner(visible);
+    fn set_cross_section_visible(&mut self, visible: bool) -> PyResult<()> {
+        catch_ffi_panic("RustGeometry3DScene::set_cross_section_visible", || {
+            self.set_cross_section_visible_inner(visible);
+            Ok(())
+        })
     }
 
-    fn set_cross_section_color(&mut self, color: &str) {
-        self.set_cross_section_color_inner(color);
+    fn set_cross_section_color(&mut self, color: &str) -> PyResult<()> {
+        catch_ffi_panic("RustGeometry3DScene::set_cross_section_color", || {
+            self.set_cross_section_color_inner(color);
+            Ok(())
+        })
     }
 
-    fn rotate_camera(&mut self, dyaw_deg: f32, dpitch_deg: f32) {
-        self.rotate_camera_inner(dyaw_deg, dpitch_deg);
+    fn rotate_camera(&mut self, dyaw_deg: f32, dpitch_deg: f32) -> PyResult<()> {
+        catch_ffi_panic("RustGeometry3DScene::rotate_camera", || {
+            self.rotate_camera_inner(dyaw_deg, dpitch_deg);
+            Ok(())
+        })
     }
 
-    fn set_auto_rotate(&mut self, yaw_speed: f32, pitch_speed: f32) {
-        self.set_auto_rotate_inner(yaw_speed, pitch_speed);
+    fn set_auto_rotate(&mut self, yaw_speed: f32, pitch_speed: f32) -> PyResult<()> {
+        catch_ffi_panic("RustGeometry3DScene::set_auto_rotate", || {
+            self.set_auto_rotate_inner(yaw_speed, pitch_speed);
+            Ok(())
+        })
     }
 
-    fn stop_motion(&mut self) {
-        self.stop_motion_inner();
+    fn stop_motion(&mut self) -> PyResult<()> {
+        catch_ffi_panic("RustGeometry3DScene::stop_motion", || {
+            self.stop_motion_inner();
+            Ok(())
+        })
     }
 
-    fn zoom_camera(&mut self, factor: f32) {
-        self.zoom_camera_inner(factor);
+    fn zoom_camera(&mut self, factor: f32) -> PyResult<()> {
+        catch_ffi_panic("RustGeometry3DScene::zoom_camera", || {
+            self.zoom_camera_inner(factor);
+            Ok(())
+        })
     }
 
-    fn step_animation(&mut self, dt_sec: f32) {
-        self.step_animation_inner(dt_sec);
+    fn step_animation(&mut self, dt_sec: f32) -> PyResult<()> {
+        catch_ffi_panic("RustGeometry3DScene::step_animation", || {
+            self.step_animation_inner(dt_sec);
+            Ok(())
+        })
     }
 
     fn get_camera_state(&self) -> (f32, f32, f32, f32, f32) {
@@ -1967,12 +2132,16 @@ impl RustGeometry3DScene {
     }
 
     #[pyo3(signature = (view_w, view_h, dpi_scale = 1.0))]
-    fn build_render_snapshot(&self, view_w: f32, view_h: f32, dpi_scale: f32) -> String {
-        self.build_render_snapshot_inner(view_w, view_h, dpi_scale)
+    fn build_render_snapshot(&self, view_w: f32, view_h: f32, dpi_scale: f32) -> PyResult<String> {
+        catch_ffi_panic("RustGeometry3DScene::build_render_snapshot", || {
+            Ok(self.build_render_snapshot_inner(view_w, view_h, dpi_scale))
+        })
     }
 
     fn apply_command_json(&mut self, cmd_json: &str) -> PyResult<String> {
-        self.apply_command_json_inner(cmd_json)
-            .map_err(PyValueError::new_err)
+        catch_ffi_panic("RustGeometry3DScene::apply_command_json", || {
+            self.apply_command_json_inner(cmd_json)
+                .map_err(PyValueError::new_err)
+        })
     }
 }

@@ -1,3 +1,4 @@
+use crate::ffi_guard::catch_ffi_panic;
 use pyo3::prelude::*;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -108,20 +109,25 @@ pub fn strip_wake_word_core(raw: &str) -> (bool, String) {
             // Only strip if wake word appears near the beginning (first 24 folded bytes)
             if byte_pos <= 24 {
                 let end_folded_byte = byte_pos + prefix.len();
-                // Check word boundary after prefix
-                let next_ok = folded[end_folded_byte..]
-                    .chars()
-                    .next()
+                // Check word boundary after prefix safely via .get()
+                let next_ok = folded
+                    .get(end_folded_byte..)
+                    .and_then(|s| s.chars().next())
                     .map(|c| !c.is_ascii_alphanumeric())
                     .unwrap_or(true);
                 if next_ok {
                     // Translate folded char count to original byte index
-                    let chars_before_end = folded[..end_folded_byte].chars().count();
+                    let chars_before_end = folded
+                        .get(..end_folded_byte)
+                        .map(|s| s.chars().count())
+                        .unwrap_or(orig_chars.len());
                     let orig_cut = orig_chars
                         .get(chars_before_end)
                         .map(|&(b, _)| b)
                         .unwrap_or(trimmed.len());
-                    let rest = trimmed[orig_cut..]
+                    let rest = trimmed
+                        .get(orig_cut..)
+                        .unwrap_or("")
                         .trim_start_matches(|c: char| {
                             c.is_whitespace() || matches!(c, ',' | '.' | ':' | ';' | '!' | '-' | '—')
                         })
@@ -806,16 +812,18 @@ fn parse_single_clause(orig_clause: &str) -> Option<(VoiceCommand, String)> {
             .cloned()
             .unwrap_or_else(|| "G".to_string());
         if let Some(pts) = tri {
-            return Some((
-                VoiceCommand {
-                    action: "ADD_CENTROID".to_string(),
-                    params: json!({ "name": name, "p1": pts[0], "p2": pts[1], "p3": pts[2] }),
-                },
-                format!(
-                    "Đã dựng trọng tâm {} của tam giác {}{}{}.",
-                    name, pts[0], pts[1], pts[2]
-                ),
-            ));
+            if let (Some(p0), Some(p1), Some(p2)) = (pts.first(), pts.get(1), pts.get(2)) {
+                return Some((
+                    VoiceCommand {
+                        action: "ADD_CENTROID".to_string(),
+                        params: json!({ "name": name, "p1": p0, "p2": p1, "p3": p2 }),
+                    },
+                    format!(
+                        "Đã dựng trọng tâm {} của tam giác {}{}{}.",
+                        name, p0, p1, p2
+                    ),
+                ));
+            }
         }
     }
 
@@ -899,6 +907,20 @@ fn parse_single_clause(orig_clause: &str) -> Option<(VoiceCommand, String)> {
                 params: json!({ "kind": "SPHERE" }),
             },
             "Đã dựng hình cầu (S).".to_string(),
+        ));
+    }
+    if folded == "ve hinh"
+        || folded == "dung hinh"
+        || folded == "ve hinh 3d"
+        || folded == "dung hinh 3d"
+        || folded == "mo hinh 3d"
+    {
+        return Some((
+            VoiceCommand {
+                action: "SWITCH_MODE".to_string(),
+                params: json!({ "mode": "GEOMETRY_3D" }),
+            },
+            "Đã mở không gian vẽ hình học 3D.".to_string(),
         ));
     }
 
@@ -1163,8 +1185,14 @@ pub fn route_vietnamese_voice_core(
 
 #[pyfunction]
 #[pyo3(signature = (text, wake_triggered = false, asr_confidence = 1.0))]
-pub fn route_vietnamese_voice_rs(text: &str, wake_triggered: bool, asr_confidence: f64) -> String {
-    route_vietnamese_voice_core(text, wake_triggered, asr_confidence)
+pub fn route_vietnamese_voice_rs(
+    text: &str,
+    wake_triggered: bool,
+    asr_confidence: f64,
+) -> PyResult<String> {
+    catch_ffi_panic("route_vietnamese_voice_rs", || {
+        Ok(route_vietnamese_voice_core(text, wake_triggered, asr_confidence))
+    })
 }
 
 #[pyclass]
@@ -1178,11 +1206,15 @@ impl RustVoiceCommandRouter {
     }
 
     #[pyo3(signature = (text, wake_triggered = false, asr_confidence = 1.0))]
-    fn route(&self, text: &str, wake_triggered: bool, asr_confidence: f64) -> String {
-        route_vietnamese_voice_core(text, wake_triggered, asr_confidence)
+    fn route(&self, text: &str, wake_triggered: bool, asr_confidence: f64) -> PyResult<String> {
+        catch_ffi_panic("RustVoiceCommandRouter::route", || {
+            Ok(route_vietnamese_voice_core(text, wake_triggered, asr_confidence))
+        })
     }
 
-    fn strip_wake_word(&self, text: &str) -> (bool, String) {
-        strip_wake_word_core(text)
+    fn strip_wake_word(&self, text: &str) -> PyResult<(bool, String)> {
+        catch_ffi_panic("RustVoiceCommandRouter::strip_wake_word", || {
+            Ok(strip_wake_word_core(text))
+        })
     }
 }

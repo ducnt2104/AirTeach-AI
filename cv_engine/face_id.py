@@ -182,8 +182,9 @@ class ArcFace512Extractor:
                 from cv_engine.app_paths import ensure_concurrent_futures_eager
 
                 ensure_concurrent_futures_eager()
+                f_bytes = face_model_path.read_bytes()
                 f_opts = mp_vision.FaceDetectorOptions(
-                    base_options=mp_python.BaseOptions(model_asset_path=str(face_model_path)),
+                    base_options=mp_python.BaseOptions(model_asset_buffer=f_bytes),
                     running_mode=mp_vision.RunningMode.IMAGE,
                     min_detection_confidence=float(min_detection_confidence),
                 )
@@ -204,18 +205,20 @@ class ArcFace512Extractor:
             for candidate_name in ("w600k_r50.onnx", "w600k_mbf.onnx", "buffalo_l.onnx", "buffalo_s.onnx"):
                 cand_path = c_dir / candidate_name
                 if cand_path.exists() and cand_path.stat().st_size > 1_000_000:
+                    cand_bytes = cand_path.read_bytes()
                     try:
                         import onnxruntime as ort  # type: ignore[import-not-found]
 
                         self.ort_session = ort.InferenceSession(
-                            str(cand_path),
+                            cand_bytes,
                             providers=["CPUExecutionProvider"],
                         )
                         break
                     except Exception as exc:
                         _ = exc
                         try:
-                            self.arcface_dnn = cv2.dnn.readNetFromONNX(str(cand_path))
+                            buf = np.frombuffer(cand_bytes, dtype=np.uint8)
+                            self.arcface_dnn = cv2.dnn.readNetFromONNX(buf)
                             break
                         except cv2.error as cv_exc:
                             _ = cv_exc
@@ -226,7 +229,9 @@ class ArcFace512Extractor:
         sface_path = models_dir / "mobilefacenet.onnx"
         if sface_path.exists() and sface_path.stat().st_size > 1_000_000:
             try:
-                self.sface_recognizer = cv2.FaceRecognizerSF_create(str(sface_path), "")
+                sface_buf = np.frombuffer(sface_path.read_bytes(), dtype=np.uint8)
+                empty_cfg = np.empty((0,), dtype=np.uint8)
+                self.sface_recognizer = cv2.FaceRecognizerSF.create("onnx", sface_buf, empty_cfg)
                 neutral_112 = np.full((112, 112, 3), 128, dtype=np.uint8)
                 cv2.circle(neutral_112, (56, 56), 42, (165, 165, 165), -1)
                 cv2.circle(neutral_112, (38, 52), 6, (50, 50, 50), -1)

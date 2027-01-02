@@ -31,17 +31,20 @@ from typing import Callable, List, Optional, Sequence, Tuple
 import numpy as np
 
 try:
-    from cv_engine.app_paths import get_app_logger, get_user_models_dir, resource_path
+    from cv_engine.app_paths import get_app_logger, get_model_search_dirs, get_user_models_dir, resource_path
 
     _LOGGER = get_app_logger("voice.wake_word")
 except Exception:
     _LOGGER = logging.getLogger("airteach.voice.wake_word")
 
     def get_user_models_dir() -> Path:
-        return Path.home() / "AppData" / "Roaming" / "AirTeachAI" / "models"
+        return Path.home() / "AppData" / "Local" / "AirTeachAI" / "models"
 
     def resource_path(relative_path: str | Path) -> Path:
         return Path(relative_path)
+
+    def get_model_search_dirs() -> List[Path]:
+        return [get_user_models_dir(), resource_path("models")]
 
 
 try:
@@ -174,6 +177,105 @@ def strip_wake_word(text: str) -> Tuple[bool, str, str]:
     return (False, "", raw)
 
 
+def _load_kws_token_set(tokens_path: Path) -> set[str]:
+    """Parse the first column of `tokens.txt` into a set of valid KWS vocabulary tokens."""
+    valid: set[str] = set()
+    try:
+        for raw_line in tokens_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            parts = stripped.split()
+            if parts:
+                valid.add(parts[0])
+    except OSError as exc:
+        _LOGGER.warning("Unable to read KWS tokens.txt at %s: %s", tokens_path, exc)
+    return valid
+
+
+def _is_valid_kws_keyword_line(line: str, valid_tokens: set[str]) -> bool:
+    """
+    Verify every token on a `keywords.txt` line exists in `tokens.txt`.
+    Prevents C++ `sherpa-onnx` `InitKeywords` from calling `SHERPA_ONNX_EXIT(-1)`.
+    """
+    stripped = line.strip()
+    if not stripped:
+        return False
+    token_count = 0
+    for field in stripped.split():
+        if field.startswith(("@", ":", "#")):
+            continue
+        token_count += 1
+        if field not in valid_tokens:
+            return False
+    return token_count > 0
+
+
+def _ensure_valid_kws_keywords_file(folder: Path, tokens_path: Path) -> Optional[Path]:
+    """
+    Return a guaranteed token-validated `keywords_file` written under `%LOCALAPPDATA%\\AirTeachAI\\models`
+    (never mutating `Program Files` and self-healing legacy invalid `AIR TEACH OI` files).
+    """
+    valid_tokens = _load_kws_token_set(tokens_path)
+    if not valid_tokens:
+        return None
+
+    writable_models_dir = get_user_models_dir()
+    writable_models_dir.mkdir(parents=True, exist_ok=True)
+    safe_kw_target = writable_models_dir / f"{folder.name}_airteach_keywords.txt"
+
+    for existing_cand in (safe_kw_target, folder / "airteach_keywords.txt", folder / "keywords.txt"):
+        if existing_cand.exists():
+            try:
+                lines = [
+                    ln.strip()
+                    for ln in existing_cand.read_text(encoding="utf-8", errors="replace").splitlines()
+                    if ln.strip()
+                ]
+                if lines and all(_is_valid_kws_keyword_line(ln, valid_tokens) for ln in lines):
+                    return existing_cand
+            except OSError:
+                pass
+
+    # Candidate wake lines ordered from ARPABET phoneme KWS (zh-en-3M) to BPE / character vocabularies
+    candidate_wake_lines = [
+        "EH1 R T IY1 CH OY1 @AIRTEACH_OI",
+        "HH EY1 EH1 R T IY1 CH @HEY_AIRTEACH",
+        "EH1 R T IY1 CH @AIRTEACH",
+        "CH ER1 L IY1 OY1 @TRO_LY_OI",
+        "▁AIR ▁TEACH @AIRTEACH",
+        "▁air ▁teach @AIRTEACH",
+        "AIR TEACH OI @AIRTEACH_OI",
+        "TRO LY OI @TRO_LY_OI",
+        "a i r t e a c h @AIRTEACH",
+    ]
+    validated_lines = [ln for ln in candidate_wake_lines if _is_valid_kws_keyword_line(ln, valid_tokens)]
+    if not validated_lines:
+        _LOGGER.warning(
+            "No compatible wake-word token sequence found for %s (%d tokens); skipping neural KWS safely.",
+            tokens_path,
+            len(valid_tokens),
+        )
+        return None
+
+    payload = "\n".join(validated_lines) + "\n"
+    try:
+        safe_kw_target.write_text(payload, encoding="utf-8")
+    except OSError as exc:
+        _LOGGER.warning("Unable to write validated KWS keywords to %s: %s", safe_kw_target, exc)
+        return None
+
+    # Best-effort self-heal legacy invalid airteach_keywords.txt if located in user writable models dir
+    legacy_kw = folder / "airteach_keywords.txt"
+    if legacy_kw != safe_kw_target and legacy_kw.exists():
+        try:
+            legacy_kw.write_text(payload, encoding="utf-8")
+        except OSError:
+            pass
+
+    return safe_kw_target
+
+
 def _discover_kws_model_files(search_dirs: Sequence[Path]) -> Optional[Tuple[Path, Path, Path, Path, Path]]:
     """Locate sherpa-onnx KWS transducer files (`encoder`, `decoder`, `joiner`, `tokens`, `keywords`)."""
     for base in search_dirs:
@@ -193,17 +295,9 @@ def _discover_kws_model_files(search_dirs: Sequence[Path]) -> Optional[Tuple[Pat
             enc = next((p for p in encoders if "int8" in p.name.lower()), encoders[0])
             dec = next((p for p in decoders if "int8" in p.name.lower()), decoders[0])
             joi = next((p for p in joiners if "int8" in p.name.lower()), joiners[0])
-            kw_file = folder / "airteach_keywords.txt"
-            if not kw_file.exists():
-                default_kw = folder / "keywords.txt"
-                if default_kw.exists():
-                    kw_file = default_kw
-                else:
-                    try:
-                        kw_file.write_text("AIR TEACH OI\nTRO LY OI\n", encoding="utf-8")
-                    except OSError as exc:
-                        _LOGGER.warning("Unable to write default KWS keywords file in %s: %s", folder, exc)
-                        continue
+            kw_file = _ensure_valid_kws_keywords_file(folder, tokens)
+            if kw_file is None:
+                continue
             return (enc, dec, joi, tokens, kw_file)
     return None
 
@@ -253,8 +347,9 @@ class LocalWakeWordDetector:
         search_dirs: List[Path] = []
         if explicit_dir is not None:
             search_dirs.append(Path(explicit_dir))
-        search_dirs.append(get_user_models_dir())
-        search_dirs.append(resource_path("models"))
+        for cand_dir in get_model_search_dirs():
+            if cand_dir not in search_dirs:
+                search_dirs.append(cand_dir)
 
         found = _discover_kws_model_files(search_dirs)
         if found is None:
@@ -271,8 +366,8 @@ class LocalWakeWordDetector:
                 decoder=str(dec),
                 joiner=str(joi),
                 keywords_file=str(kw_file),
-                num_threads=self.num_threads,
-                sample_rate=float(self.sample_rate),
+                num_threads=int(self.num_threads),
+                sample_rate=int(self.sample_rate),
                 feature_dim=80,
                 keywords_score=1.5,
                 keywords_threshold=0.35,

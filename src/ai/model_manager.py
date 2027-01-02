@@ -77,7 +77,8 @@ except Exception:
     _LOGGER = logging.getLogger("airteach.ai.model_manager")
 
     def get_user_data_dir() -> Path:
-        p = Path.home() / "AppData" / "Roaming" / "AirTeachAI"
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        p = (Path(local_app) if local_app else (Path.home() / "AppData" / "Local")) / "AirTeachAI"
         p.mkdir(parents=True, exist_ok=True)
         return p
 

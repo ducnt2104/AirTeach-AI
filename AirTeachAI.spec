@@ -96,12 +96,26 @@ def _add_collect_all(pkg_name: str, filter_pyside: bool = False) -> None:
         d = [item for item in d if _keep_pyside_item(f"{item[0]} {item[1]}")]
         b = [item for item in b if _keep_pyside_item(f"{item[0]} {item[1]}")]
         h = [mod for mod in h if _keep_pyside_item(mod)]
+    if pkg_name == "onnxruntime":
+        # `onnxruntime_pybind11_state.pyd` (1.32+) is statically linked and does NOT import `onnxruntime.dll`,
+        # whereas `_sherpa_onnx` dynamically links to `sherpa_onnx/lib/onnxruntime.dll` (1.28).
+        # Excluding duplicate `onnxruntime/capi/onnxruntime.dll` eliminates the C++ ABI collision (`exit(-1)`).
+        b = [
+            item
+            for item in b
+            if Path(str(item[0])).name.lower() != "onnxruntime.dll"
+        ]
+        d = [
+            item
+            for item in d
+            if Path(str(item[0])).name.lower() != "onnxruntime.dll"
+        ]
     datas.extend(d)
     binaries.extend(b)
     hiddenimports.extend(h)
 
 
-for pkg in ("mediapipe", "fitz", "pymupdf", "cv2", "docx", "pptx", "onnxruntime", "sherpa_onnx", "moderngl"):
+for pkg in ("sherpa_onnx", "mediapipe", "fitz", "pymupdf", "cv2", "docx", "pptx", "onnxruntime", "moderngl"):
     if importlib.util.find_spec(pkg) is not None:
         _add_collect_all(pkg)
 
@@ -258,6 +272,28 @@ a = Analysis(
     ],
     noarchive=False,
 )
+
+
+def _should_strip_post_analysis_entry(entry) -> bool:
+    """
+    Enforce post-Analysis binary/data hygiene after PyInstaller standard hooks run:
+    1. Strip `onnxruntime/capi/onnxruntime.dll` re-added by `hook-onnxruntime.py` so
+       `_sherpa_onnx` exclusively binds to `sherpa_onnx/lib/onnxruntime.dll` (no C++ ABI exit(-1)).
+    2. Strip unused heavy PySide6 modules (`Qt6WebEngineCore`, `Qt6Quick`, etc.) re-added by `hook-PySide6.py`.
+    """
+    dest = str(entry[0]).replace("/", "\\").lower()
+    src = str(entry[1]).replace("/", "\\").lower()
+    if dest.endswith("onnxruntime\\capi\\onnxruntime.dll") or (
+        src.endswith("onnxruntime\\capi\\onnxruntime.dll") and "sherpa_onnx" not in dest
+    ):
+        return True
+    if ("pyside6" in dest or "pyside6" in src) and not _keep_pyside_item(f"{dest} {src}"):
+        return True
+    return False
+
+
+a.binaries = type(a.binaries)([e for e in a.binaries if not _should_strip_post_analysis_entry(e)])
+a.datas = type(a.datas)([e for e in a.datas if not _should_strip_post_analysis_entry(e)])
 
 pyz = PYZ(a.pure)
 
